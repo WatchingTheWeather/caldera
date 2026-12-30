@@ -53,8 +53,6 @@ struct Work {
     int32_t *ex_start = nullptr, *ex_ng = nullptr, *ex_dst = nullptr, *ex_tok = nullptr;
     void* ex_scr = nullptr;
     float* scores = nullptr;                                    // score_cap floats: a pass's rows of scores
-    float* idx_thr = nullptr;                                   // [pass] safe pruning thresholds for idx_scores_pruned
-    float* blkmax = nullptr;                                    // [pass][context/64 + 1] coarse block maxima (approx prefilter)
     int64_t score_cap = 0;
     int pass = 0;                                               // rows an attention pass takes at most
     int32_t* sel = nullptr;                                     // [pass][top_k]

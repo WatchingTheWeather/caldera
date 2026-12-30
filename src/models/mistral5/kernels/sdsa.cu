@@ -8,6 +8,9 @@
 
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
+
+#include <atomic>
+#include <string_view>
 #if defined(__HIPCC__)
 #include "basalt/gpu/hip_mma.cuh"
 #endif
@@ -212,6 +215,76 @@ __device__ __forceinline__ void key_tile_store(const uint32_t (&kw)[(kKeys * kKe
 
 __device__ void idx_scores_wide_stage(const float* __restrict__ qf, const float* __restrict__ qw,
                                       const int32_t* __restrict__ pos, int rows, int top_k,
+                                      const uint8_t* __restrict__ idx, int64_t cs, float* __restrict__ scores, int64_t ld) {
+    const int r0 = blockIdx.y * kScoreRows, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int64_t key0 = (int64_t) blockIdx.x * kScoreKeys;
+    __shared__ int64_t s_n;
+    if (threadIdx.x == 0) {
+        int64_t n = 0;
+        for (int i = 0; i < kScoreRows && r0 + i < rows; ++i) {
+            const int64_t ni = (int64_t) pos[r0 + i] + 1;
+            if (ni > top_k && ni > n) n = ni;
+        }
+        s_n = n;
+    }
+    __shared__ __align__(16) uint8_t sa[kScoreRows * kIdxHeads][kScoreLd];
+    __shared__ __align__(16) uint8_t sb[kScoreKeys][kScoreLd];
+    __shared__ float sks[kScoreKeys];
+    __syncthreads();
+    if (key0 >= s_n) return;
+    uint32_t kw[kKeyTileLoads<kScoreKeys, kScoreWarps * 32>];
+    key_tile_load<kScoreKeys, kScoreWarps * 32>(kw, idx, cs, key0, s_n);
+    for (int i = threadIdx.x; i < kScoreRows * kIdxHeads * kIdxDim / 4; i += kScoreWarps * 32) {
+        const int ar = i / (kIdxDim / 4), c = i % (kIdxDim / 4);
+        uint32_t w = 0;
+        if (r0 + ar / kIdxHeads < rows) {
+            const float4 v = *reinterpret_cast<const float4*>(qf + ((size_t) r0 * kIdxHeads + ar) * kIdxDim + 4 * c);
+            w = (uint32_t) to_e4m3(v.x) | (uint32_t) to_e4m3(v.y) << 8 | (uint32_t) to_e4m3(v.z) << 16 |
+                (uint32_t) to_e4m3(v.w) << 24;
+        }
+        *reinterpret_cast<uint32_t*>(&sa[ar][4 * c]) = w;
+    }
+    key_tile_store<kScoreKeys, kScoreWarps * 32>(kw, sb, sks);
+    __syncthreads();
+    const int g = lane >> 2, t = lane & 3;
+    float acc[kScoreKeys / 8][4] = {};
+#pragma unroll
+    for (int ks = 0; ks < kIdxDim / 32; ++ks) {
+        uint32_t a[4];
+        a[0] = *reinterpret_cast<const uint32_t*>(&sa[warp * 16 + g][ks * 32 + 4 * t]);
+        a[1] = *reinterpret_cast<const uint32_t*>(&sa[warp * 16 + g + 8][ks * 32 + 4 * t]);
+        a[2] = *reinterpret_cast<const uint32_t*>(&sa[warp * 16 + g][ks * 32 + 16 + 4 * t]);
+        a[3] = *reinterpret_cast<const uint32_t*>(&sa[warp * 16 + g + 8][ks * 32 + 16 + 4 * t]);
+#pragma unroll
+        for (int j = 0; j < kScoreKeys / 8; ++j) {
+            const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&sb[j * 8 + g][ks * 32 + 4 * t]);
+            const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&sb[j * 8 + g][ks * 32 + 16 + 4 * t]);
+            mma_e4m3(acc[j], a, b0, b1);
+        }
+    }
+    const int h = g & 3;
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {
+        const int r = r0 + warp * (16 / kIdxHeads) + (g >> 2) + 2 * half;
+        const bool live = r < rows && (int64_t) pos[r < rows ? r : 0] + 1 > top_k;
+        const float w = live ? qw[(size_t) r * kIdxHeads + h] : 0.f;
+        const int64_t n = live ? (int64_t) pos[r] + 1 : 0;
+#pragma unroll
+        for (int j = 0; j < kScoreKeys / 8; ++j)
+#pragma unroll
+            for (int e = 0; e < 2; ++e) {
+                float v = w * fmaxf(acc[j][2 * half + e], 0.0f);
+                v += __shfl_xor_sync(0xffffffffu, v, 4);
+                v += __shfl_xor_sync(0xffffffffu, v, 8);
+                const int kk = j * 8 + 2 * t + e;
+                if (h == 0 && key0 + kk < n) scores[(size_t) r * ld + key0 + kk] = v * sks[kk];
+            }
+    }
+}
+
+#if defined(__HIPCC__)
+__device__ void idx_scores_wide_stage_gfx1030(const float* __restrict__ qf, const float* __restrict__ qw,
+                                      const int32_t* __restrict__ pos, int rows, int top_k,
                                       const uint8_t* __restrict__ idx, int64_t cs, float* __restrict__ scores,
                                       int64_t ld) {
     // RDNA2 form: the generic mma_e4m3 path emulates FP8 MMA in scalar code and reconverts the same
@@ -308,446 +381,7 @@ __device__ void idx_scores_wide_stage(const float* __restrict__ qf, const float*
     }
 }
 
-__device__ void idx_scores_pruned_stage(const float* __restrict__ qf, const float* __restrict__ qw,
-                                        const int32_t* __restrict__ pos, int rows, int top_k,
-                                        const uint8_t* __restrict__ idx, int64_t cs, float* __restrict__ scores,
-                                        int64_t ld, const float* __restrict__ thr, int64_t skip_keys) {
-    // Wide stage with exact block pruning. The first 32 dims are summed exactly; the remaining dims are
-    // bounded rigorously per (row, head) by sum_d |q_d| * absmax_d(this key tile), so
-    // score(token, key) <= sks[key] * sum_h |qw_h| * (relu(partial_h) + restbound_h).
-    // When that bound is at or under the row's safe threshold for every row of the block, the tile
-    // cannot hold a selected key and is written as -inf instead of running the remaining 96 dims.
-    // Tiles below skip_keys were already scored exactly by the caller's threshold pre-pass.
-    const int r0 = blockIdx.y * kScoreRows, tid = (int) threadIdx.x;
-    const int64_t key0 = (int64_t) blockIdx.x * kScoreKeys;
-    __shared__ int64_t s_n;
-    if (tid == 0) {
-        int64_t n = 0;
-        for (int i = 0; i < kScoreRows && r0 + i < rows; ++i) {
-            const int64_t ni = (int64_t) pos[r0 + i] + 1;
-            if (ni > top_k && ni > n) n = ni;
-        }
-        s_n = n;
-    }
-    __shared__ __align__(16) uint16_t sa[kScoreRows * kIdxHeads][kIdxDim + 1];
-    __shared__ __align__(16) uint16_t sb[kScoreKeys][kIdxDim + 1];
-    __shared__ float sks[kScoreKeys];
-    __syncthreads();
-    if (key0 >= s_n || key0 + kScoreKeys <= skip_keys) return;
-    for (int i = tid; i < kScoreRows * kIdxHeads * (kIdxDim / 4); i += kScoreWarps * 32) {
-        const int ar = i / (kIdxDim / 4), c = i % (kIdxDim / 4);
-        if (r0 + ar / kIdxHeads < rows) {
-            const float4 v = *reinterpret_cast<const float4*>(qf + ((size_t) r0 * kIdxHeads + ar) * kIdxDim + 4 * c);
-            sa[ar][4 * c] = bk::f16_from_f32(v.x);
-            sa[ar][4 * c + 1] = bk::f16_from_f32(v.y);
-            sa[ar][4 * c + 2] = bk::f16_from_f32(v.z);
-            sa[ar][4 * c + 3] = bk::f16_from_f32(v.w);
-        } else {
-            sa[ar][4 * c] = sa[ar][4 * c + 1] = sa[ar][4 * c + 2] = sa[ar][4 * c + 3] = 0;
-        }
-    }
-    uint32_t kw[kKeyTileLoads<kScoreKeys, kScoreWarps * 32>];
-    key_tile_load<kScoreKeys, kScoreWarps * 32>(kw, idx, cs, key0, s_n);
-#pragma unroll
-    for (int it = 0; it < kKeyTileLoads<kScoreKeys, kScoreWarps * 32>; ++it) {
-        const int i = tid + it * kScoreWarps * 32, kk = i / kKeyWords, c = i % kKeyWords;
-        if (i < kScoreKeys * kKeyWords) {
-            if (c < kIdxDim / 4) {
-                const uint32_t w = kw[it];
-#pragma unroll
-                for (int j = 0; j < 4; ++j)
-                    sb[kk][4 * c + j] = bk::f16_from_f32(from_e4m3((uint8_t) (w >> (8 * j))));
-            } else {
-                sks[kk] = __uint_as_float(kw[it]);
-            }
-        }
-    }
-    __syncthreads();
-    constexpr int kPartial = 64;
-    __shared__ float part[kScoreRows * kIdxHeads][kScoreKeys];
-    __shared__ float absB[kIdxDim];
-    __shared__ float restb[kScoreRows * kIdxHeads];
-    __shared__ int s_prune;
-    if (tid >= kPartial && tid < kIdxDim) {
-        float m = 0.0f;
-        for (int kk = 0; kk < kScoreKeys; ++kk) m = fmaxf(m, fabsf(bk::f32_from_f16(sb[kk][tid])));
-        absB[tid] = m;
-    }
-    __syncthreads();
-    if (tid < kScoreRows * kIdxHeads) {
-        float s = 0.0f;
-        for (int d = kPartial; d < kIdxDim; ++d) s = fmaf(fabsf(bk::f32_from_f16(sa[tid][d])), absB[d], s);
-        restb[tid] = s;
-    }
-    const int arow = tid >> 1;                    // (token, head) row of the A tile
-    const int kbase = (tid & 1) * (kScoreKeys / 2);   // this thread's half of the key tile
-    float acc[kScoreKeys / 2] = {};
-    for (int d = 0; d < kPartial; ++d) {
-        const float a = bk::f32_from_f16(sa[arow][d]);
-#pragma unroll
-        for (int kk = 0; kk < kScoreKeys / 2; ++kk)
-            acc[kk] = fmaf(a, bk::f32_from_f16(sb[kbase + kk][d]), acc[kk]);
-    }
-    __syncthreads();
-#pragma unroll
-    for (int kk = 0; kk < kScoreKeys / 2; ++kk) part[arow][kbase + kk] = acc[kk];
-    __syncthreads();
-    __shared__ float sbnd[kScoreRows];
-    if (tid < kScoreRows) {
-        const int r = r0 + tid;
-        if (r >= rows || (int64_t) pos[r] + 1 <= top_k) {
-            sbnd[tid] = 1e30f;   // never prune a block containing such a row
-        } else {
-            float m = 0.0f;
-            for (int key = 0; key < kScoreKeys; ++key) {
-                float b = 0.0f;
-                for (int h = 0; h < kIdxHeads; ++h)
-                    b += fabsf(qw[(size_t) r * kIdxHeads + h]) *
-                         (fmaxf(part[tid * kIdxHeads + h][key], 0.0f) + restb[tid * kIdxHeads + h]);
-                m = fmaxf(m, b * sks[key]);
-            }
-            sbnd[tid] = m;
-        }
-    }
-    __syncthreads();
-    if (tid == 0) {
-        int all = 1;
-        for (int rr = 0; rr < kScoreRows; ++rr)
-            if (!(sbnd[rr] <= thr[blockIdx.y * kScoreRows + rr])) all = 0;
-        s_prune = all;
-    }
-    __syncthreads();
-    if (s_prune) {
-        for (int i = tid; i < kScoreRows * kScoreKeys; i += kScoreWarps * 32) {
-            const int rr = i / kScoreKeys, kk = i % kScoreKeys;
-            if (r0 + rr < rows) scores[(size_t) (r0 + rr) * ld + key0 + kk] = -1e30f;
-        }
-        return;
-    }
-    for (int d = kPartial; d < kIdxDim; ++d) {
-        const float a = bk::f32_from_f16(sa[arow][d]);
-#pragma unroll
-        for (int kk = 0; kk < kScoreKeys / 2; ++kk)
-            acc[kk] = fmaf(a, bk::f32_from_f16(sb[kbase + kk][d]), acc[kk]);
-    }
-    __syncthreads();
-#pragma unroll
-    for (int kk = 0; kk < kScoreKeys / 2; ++kk) part[arow][kbase + kk] = acc[kk];
-    __syncthreads();
-    if (tid < kScoreRows * 4) {
-        const int tok = tid >> 2, kq = tid & 3;
-        const int r = r0 + tok;
-        if (r < rows) {
-            const int64_t n = (int64_t) pos[r] + 1;
-            if (n > top_k) {
-                const float w0 = qw[(size_t) r * kIdxHeads + 0], w1 = qw[(size_t) r * kIdxHeads + 1];
-                const float w2 = qw[(size_t) r * kIdxHeads + 2], w3 = qw[(size_t) r * kIdxHeads + 3];
-                for (int key = kq; key < kScoreKeys; key += 4) {
-                    if (key0 + key < n) {
-                        const float v = w0 * fmaxf(part[tok * kIdxHeads + 0][key], 0.0f) +
-                                        w1 * fmaxf(part[tok * kIdxHeads + 1][key], 0.0f) +
-                                        w2 * fmaxf(part[tok * kIdxHeads + 2][key], 0.0f) +
-                                        w3 * fmaxf(part[tok * kIdxHeads + 3][key], 0.0f);
-                        scores[(size_t) r * ld + key0 + key] = v * sks[key];
-                    }
-                }
-            }
-        }
-    }
-}
-
-__global__ void __launch_bounds__(kScoreWarps * 32, 2) idx_scores_pruned_kernel(const float* __restrict__ qf,
-                                                                       const float* __restrict__ qw,
-                                                                       const int32_t* __restrict__ pos, int rows, int top_k,
-                                                                       const uint8_t* __restrict__ idx, int64_t cs,
-                                                                       float* __restrict__ scores, int64_t ld,
-                                                                       const float* __restrict__ thr, int64_t skip_keys) {
-    bk::pdl_wait();
-    idx_scores_pruned_stage(qf, qw, pos, rows, top_k, idx, cs, scores, ld, thr, skip_keys);
-}
-
-__device__ void idx_coarse_stage(const float* __restrict__ qf, const float* __restrict__ qw,
-                                 const int32_t* __restrict__ pos, int rows, int top_k,
-                                 const uint8_t* __restrict__ idx, int64_t cs, float* __restrict__ scores,
-                                 int64_t ld) {
-    // Coarse pass of the approximate indexer: scores only every 8th key (positions key0s + 8*kk),
-    // written densely into scores[row][blockIdx.x * kScoreKeys + kk] with ld = sampled-key count.
-    // Sampled keys at or past a row's length are written as -inf so block maxima stay well-defined.
-    // RDNA2 form: the generic mma_e4m3 path emulates FP8 MMA in scalar code and reconverts the same
-    // activation bytes for every key tile. Here both tiles are dequantized to FP16 in LDS once (E4M3
-    // values are exact in FP16) and the inner loop is plain FMA; the head reduction moves to a second
-    // LDS pass. Same sums, different float accumulation order than the fragment path.
-    const int r0 = blockIdx.y * kScoreRows, tid = (int) threadIdx.x;
-    const int64_t key0 = (int64_t) blockIdx.x * kScoreKeys * 8;   // first sampled key position
-    __shared__ int64_t s_n;
-    if (tid == 0) {
-        int64_t n = 0;
-        for (int i = 0; i < kScoreRows && r0 + i < rows; ++i) {
-            const int64_t ni = (int64_t) pos[r0 + i] + 1;
-            if (ni > top_k && ni > n) n = ni;
-        }
-        s_n = n;
-    }
-    __shared__ __align__(16) uint16_t sa[kScoreRows * kIdxHeads][kIdxDim + 1];
-    __shared__ __align__(16) uint16_t sb[kScoreKeys][kIdxDim + 1];
-    __shared__ float sks[kScoreKeys];
-    __syncthreads();
-    if (key0 >= s_n) return;
-    for (int i = tid; i < kScoreRows * kIdxHeads * (kIdxDim / 4); i += kScoreWarps * 32) {
-        const int ar = i / (kIdxDim / 4), c = i % (kIdxDim / 4);
-        if (r0 + ar / kIdxHeads < rows) {
-            const float4 v = *reinterpret_cast<const float4*>(qf + ((size_t) r0 * kIdxHeads + ar) * kIdxDim + 4 * c);
-            sa[ar][4 * c] = bk::f16_from_f32(v.x);
-            sa[ar][4 * c + 1] = bk::f16_from_f32(v.y);
-            sa[ar][4 * c + 2] = bk::f16_from_f32(v.z);
-            sa[ar][4 * c + 3] = bk::f16_from_f32(v.w);
-        } else {
-            sa[ar][4 * c] = sa[ar][4 * c + 1] = sa[ar][4 * c + 2] = sa[ar][4 * c + 3] = 0;
-        }
-    }
-    uint32_t kw[kKeyTileLoads<kScoreKeys, kScoreWarps * 32>];
-#pragma unroll
-    for (int it = 0; it < kKeyTileLoads<kScoreKeys, kScoreWarps * 32>; ++it) {
-        const int i = min(tid + it * kScoreWarps * 32, kScoreKeys * kKeyWords - 1), kk = i / kKeyWords, c = i % kKeyWords;
-        const int64_t key = key0 + (int64_t) kk * 8;
-        const uint32_t w = *reinterpret_cast<const uint32_t*>(idx + (size_t) min(key, s_n - 1) * cs + 4 * c);
-        kw[it] = key < s_n ? w : 0u;
-    }
-#pragma unroll
-    for (int it = 0; it < kKeyTileLoads<kScoreKeys, kScoreWarps * 32>; ++it) {
-        const int i = tid + it * kScoreWarps * 32, kk = i / kKeyWords, c = i % kKeyWords;
-        if (i < kScoreKeys * kKeyWords) {
-            if (c < kIdxDim / 4) {
-                const uint32_t w = kw[it];
-#pragma unroll
-                for (int j = 0; j < 4; ++j)
-                    sb[kk][4 * c + j] = bk::f16_from_f32(from_e4m3((uint8_t) (w >> (8 * j))));
-            } else {
-                sks[kk] = __uint_as_float(kw[it]);
-            }
-        }
-    }
-    __syncthreads();
-    const int arow = tid >> 1;                    // (token, head) row of the A tile
-    const int kbase = (tid & 1) * (kScoreKeys / 2);   // this thread's half of the key tile
-    float acc[kScoreKeys / 2] = {};
-    for (int d = 0; d < kIdxDim; ++d) {
-        const float a = bk::f32_from_f16(sa[arow][d]);
-#pragma unroll
-        for (int kk = 0; kk < kScoreKeys / 2; ++kk)
-            acc[kk] = fmaf(a, bk::f32_from_f16(sb[kbase + kk][d]), acc[kk]);
-    }
-    __syncthreads();   // sb is dead; its storage becomes the [Arow][key] partials below
-    float* part = reinterpret_cast<float*>(sb);
-#pragma unroll
-    for (int kk = 0; kk < kScoreKeys / 2; ++kk) part[arow * kScoreKeys + kbase + kk] = acc[kk];
-    __syncthreads();
-    if (tid < kScoreRows * 4) {
-        const int tok = tid >> 2, kq = tid & 3;
-        const int r = r0 + tok;
-        if (r < rows) {
-            const int64_t n = (int64_t) pos[r] + 1;
-            if (n > top_k) {
-                const float w0 = qw[(size_t) r * kIdxHeads + 0], w1 = qw[(size_t) r * kIdxHeads + 1];
-                const float w2 = qw[(size_t) r * kIdxHeads + 2], w3 = qw[(size_t) r * kIdxHeads + 3];
-                for (int key = kq; key < kScoreKeys; key += 4) {
-                    const int64_t spos = key0 + (int64_t) key * 8;
-                    float* dst = &scores[(size_t) r * ld + blockIdx.x * kScoreKeys + key];
-                    if (spos < n) {
-                        const float v = w0 * fmaxf(part[(tok * kIdxHeads + 0) * kScoreKeys + key], 0.0f) +
-                                        w1 * fmaxf(part[(tok * kIdxHeads + 1) * kScoreKeys + key], 0.0f) +
-                                        w2 * fmaxf(part[(tok * kIdxHeads + 2) * kScoreKeys + key], 0.0f) +
-                                        w3 * fmaxf(part[(tok * kIdxHeads + 3) * kScoreKeys + key], 0.0f);
-                        *dst = v * sks[key];
-                    } else {
-                        *dst = -1e30f;
-                    }
-                }
-            }
-        }
-    }
-}
-
-__device__ void idx_scores_rescore_stage(const float* __restrict__ qf, const float* __restrict__ qw,
-                                         const int32_t* __restrict__ pos, int rows, int top_k,
-                                         const uint8_t* __restrict__ idx, int64_t cs, float* __restrict__ scores,
-                                         int64_t ld, const float* __restrict__ blkmax, const float* __restrict__ thr,
-                                         int64_t nblocks, int64_t max_keys) {
-    // Approximate-prefilter rescore: identical to the wide stage, except key tiles whose coarse
-    // block estimate (sampled max times a safety factor, in blkmax) is at or under every row's
-    // coarse threshold are written as -inf without staging or GEMM. The first 2048 keys and the
-    // last 8192 keys are always scored exactly.
-    // RDNA2 form: the generic mma_e4m3 path emulates FP8 MMA in scalar code and reconverts the same
-    // activation bytes for every key tile. Here both tiles are dequantized to FP16 in LDS once (E4M3
-    // values are exact in FP16) and the inner loop is plain FMA; the head reduction moves to a second
-    // LDS pass. Same sums, different float accumulation order than the fragment path.
-    const int r0 = blockIdx.y * kScoreRows, tid = (int) threadIdx.x;
-    const int64_t key0 = (int64_t) blockIdx.x * kScoreKeys;
-    __shared__ int64_t s_n;
-    if (tid == 0) {
-        int64_t n = 0;
-        for (int i = 0; i < kScoreRows && r0 + i < rows; ++i) {
-            const int64_t ni = (int64_t) pos[r0 + i] + 1;
-            if (ni > top_k && ni > n) n = ni;
-        }
-        s_n = n;
-    }
-    __shared__ __align__(16) uint16_t sa[kScoreRows * kIdxHeads][kIdxDim + 1];
-    __shared__ __align__(16) uint16_t sb[kScoreKeys][kIdxDim + 1];
-    __shared__ float sks[kScoreKeys];
-    __syncthreads();
-    if (key0 >= s_n) return;
-    {
-        __shared__ int s_prune;
-        if (tid == 0) {
-            int all = (key0 >= 2048 && key0 + kScoreKeys <= max_keys - 8192) ? 1 : 0;
-            if (all) {
-                for (int rr = 0; rr < kScoreRows; ++rr) {
-                    const int r = r0 + rr;
-                    const int lr = blockIdx.y * kScoreRows + rr;
-                    if (r < rows && (int64_t) pos[r] + 1 <= top_k) {
-                        all = 0;   // a shallow row in the block: never skip
-                    } else if (r < rows &&
-                               !(blkmax[(size_t) lr * nblocks + blockIdx.x] <= thr[lr])) {
-                        all = 0;
-                    }
-                }
-            }
-            s_prune = all;
-        }
-        __syncthreads();
-        if (s_prune) {
-            for (int i = tid; i < kScoreRows * kScoreKeys; i += kScoreWarps * 32) {
-                const int rr = i / kScoreKeys, kk = i % kScoreKeys;
-                if (r0 + rr < rows) scores[(size_t) (r0 + rr) * ld + key0 + kk] = -1e30f;
-            }
-            return;
-        }
-    }
-    for (int i = tid; i < kScoreRows * kIdxHeads * (kIdxDim / 4); i += kScoreWarps * 32) {
-        const int ar = i / (kIdxDim / 4), c = i % (kIdxDim / 4);
-        if (r0 + ar / kIdxHeads < rows) {
-            const float4 v = *reinterpret_cast<const float4*>(qf + ((size_t) r0 * kIdxHeads + ar) * kIdxDim + 4 * c);
-            sa[ar][4 * c] = bk::f16_from_f32(v.x);
-            sa[ar][4 * c + 1] = bk::f16_from_f32(v.y);
-            sa[ar][4 * c + 2] = bk::f16_from_f32(v.z);
-            sa[ar][4 * c + 3] = bk::f16_from_f32(v.w);
-        } else {
-            sa[ar][4 * c] = sa[ar][4 * c + 1] = sa[ar][4 * c + 2] = sa[ar][4 * c + 3] = 0;
-        }
-    }
-    uint32_t kw[kKeyTileLoads<kScoreKeys, kScoreWarps * 32>];
-    key_tile_load<kScoreKeys, kScoreWarps * 32>(kw, idx, cs, key0, s_n);
-#pragma unroll
-    for (int it = 0; it < kKeyTileLoads<kScoreKeys, kScoreWarps * 32>; ++it) {
-        const int i = tid + it * kScoreWarps * 32, kk = i / kKeyWords, c = i % kKeyWords;
-        if (i < kScoreKeys * kKeyWords) {
-            if (c < kIdxDim / 4) {
-                const uint32_t w = kw[it];
-#pragma unroll
-                for (int j = 0; j < 4; ++j)
-                    sb[kk][4 * c + j] = bk::f16_from_f32(from_e4m3((uint8_t) (w >> (8 * j))));
-            } else {
-                sks[kk] = __uint_as_float(kw[it]);
-            }
-        }
-    }
-    __syncthreads();
-    const int arow = tid >> 1;                    // (token, head) row of the A tile
-    const int kbase = (tid & 1) * (kScoreKeys / 2);   // this thread's half of the key tile
-    float acc[kScoreKeys / 2] = {};
-    for (int d = 0; d < kIdxDim; ++d) {
-        const float a = bk::f32_from_f16(sa[arow][d]);
-#pragma unroll
-        for (int kk = 0; kk < kScoreKeys / 2; ++kk)
-            acc[kk] = fmaf(a, bk::f32_from_f16(sb[kbase + kk][d]), acc[kk]);
-    }
-    __syncthreads();   // sb is dead; its storage becomes the [Arow][key] partials below
-    float* part = reinterpret_cast<float*>(sb);
-#pragma unroll
-    for (int kk = 0; kk < kScoreKeys / 2; ++kk) part[arow * kScoreKeys + kbase + kk] = acc[kk];
-    __syncthreads();
-    if (tid < kScoreRows * 4) {
-        const int tok = tid >> 2, kq = tid & 3;
-        const int r = r0 + tok;
-        if (r < rows) {
-            const int64_t n = (int64_t) pos[r] + 1;
-            if (n > top_k) {
-                const float w0 = qw[(size_t) r * kIdxHeads + 0], w1 = qw[(size_t) r * kIdxHeads + 1];
-                const float w2 = qw[(size_t) r * kIdxHeads + 2], w3 = qw[(size_t) r * kIdxHeads + 3];
-                for (int key = kq; key < kScoreKeys; key += 4) {
-                    if (key0 + key < n) {
-                        const float v = w0 * fmaxf(part[(tok * kIdxHeads + 0) * kScoreKeys + key], 0.0f) +
-                                        w1 * fmaxf(part[(tok * kIdxHeads + 1) * kScoreKeys + key], 0.0f) +
-                                        w2 * fmaxf(part[(tok * kIdxHeads + 2) * kScoreKeys + key], 0.0f) +
-                                        w3 * fmaxf(part[(tok * kIdxHeads + 3) * kScoreKeys + key], 0.0f);
-                        scores[(size_t) r * ld + key0 + key] = v * sks[key];
-                    }
-                }
-            }
-        }
-    }
-}
-
-__global__ void __launch_bounds__(kScoreWarps * 32, 2) idx_coarse_kernel(const float* __restrict__ qf,
-                                                                       const float* __restrict__ qw,
-                                                                       const int32_t* __restrict__ pos, int rows, int top_k,
-                                                                       const uint8_t* __restrict__ idx, int64_t cs,
-                                                                       float* __restrict__ scores, int64_t ld) {
-    bk::pdl_wait();
-    idx_coarse_stage(qf, qw, pos, rows, top_k, idx, cs, scores, ld);
-}
-
-__global__ void __launch_bounds__(kScoreWarps * 32, 2) idx_scores_rescore_kernel(const float* __restrict__ qf,
-                                                                       const float* __restrict__ qw,
-                                                                       const int32_t* __restrict__ pos, int rows, int top_k,
-                                                                       const uint8_t* __restrict__ idx, int64_t cs,
-                                                                       float* __restrict__ scores, int64_t ld,
-                                                                       const float* __restrict__ blkmax,
-                                                                       const float* __restrict__ thr, int64_t nblocks,
-                                                                       int64_t max_keys) {
-    bk::pdl_wait();
-    idx_scores_rescore_stage(qf, qw, pos, rows, top_k, idx, cs, scores, ld, blkmax, thr, nblocks, max_keys);
-}
-
-// Per-(row, 64-key block) coarse maxima times the safety factor, plus each row's sampled-key count
-// (as a scaled position for the threshold gather) in the tail ints past the maxima.
-__global__ void idx_blockmax_kernel(const float* __restrict__ coarse, int64_t ld, int rows, int64_t nblocks,
-                                    int64_t ncoarse, float factor, float* __restrict__ blkmax,
-                                    int32_t* __restrict__ spos, const int32_t* __restrict__ pos) {
-    const int r = blockIdx.x;
-    if (threadIdx.x == 0) spos[r] = (int32_t) (((int64_t) pos[r] + 1 + 7) / 8 - 1);
-    for (int64_t b = threadIdx.x; b < nblocks; b += blockDim.x) {
-        float m = -1e30f;
-#pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            const int64_t c = b * 8 + j;
-            if (c < ncoarse) m = fmaxf(m, coarse[(size_t) r * ld + c]);
-        }
-        blkmax[(size_t) r * nblocks + b] = m * factor;
-    }
-}
-
-// Per-row safe thresholds: the smallest selected score among the exactly scored first key tiles
-// (a lower bound of the true top_k threshold), or -inf where a row took no part.
-__global__ void idx_threshold_kernel(const float* __restrict__ scores, int64_t ld, const int32_t* __restrict__ sel,
-                                     const int32_t* __restrict__ pos, int rows, int top_k,
-                                     float* __restrict__ thr) {
-    const int r = blockIdx.x;
-    if ((int64_t) pos[r] + 1 <= top_k) {
-        if (threadIdx.x == 0) thr[r] = -1e30f;
-        return;
-    }
-    __shared__ float sm[4];
-    float m = 1e30f;
-    for (int i = threadIdx.x; i < top_k; i += blockDim.x)
-        m = fminf(m, scores[(size_t) r * ld + sel[(size_t) r * top_k + i]]);
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) m = fminf(m, __shfl_xor_sync(0xffffffffu, m, o));
-    if ((threadIdx.x & 31) == 0) sm[threadIdx.x >> 5] = m;
-    __syncthreads();
-    if (threadIdx.x == 0) thr[r] = fminf(fminf(sm[0], sm[1]), fminf(sm[2], sm[3]));
-}
+#endif
 
 __global__ void __launch_bounds__(kScoreWarps * 32, 2) idx_scores_kernel(const float* __restrict__ qf,
                                                                       const float* __restrict__ qw,
@@ -758,9 +392,93 @@ __global__ void __launch_bounds__(kScoreWarps * 32, 2) idx_scores_kernel(const f
     idx_scores_wide_stage(qf, qw, pos, rows, top_k, idx, cs, scores, ld);
 }
 
+#if defined(__HIPCC__)
+__global__ void __launch_bounds__(kScoreWarps * 32, 2) idx_scores_gfx1030_kernel(const float* __restrict__ qf,
+                                                                                 const float* __restrict__ qw,
+                                                                                 const int32_t* __restrict__ pos, int rows,
+                                                                                 int top_k, const uint8_t* __restrict__ idx,
+                                                                                 int64_t cs, float* __restrict__ scores,
+                                                                                 int64_t ld) {
+    bk::pdl_wait();
+    idx_scores_wide_stage_gfx1030(qf, qw, pos, rows, top_k, idx, cs, scores, ld);
+}
+#endif
+
 // Narrow (decode) stage: 4 rows x 64 keys per block, 4 warps (16 keys/warp).
 constexpr int kDecScoreWarps = 4, kDecScoreRows = 4, kDecScoreKeys = 64, kDecWarpKeys = kDecScoreKeys / kDecScoreWarps;
 __device__ void idx_scores_decode_stage(const float* __restrict__ qf, const float* __restrict__ qw,
+                                        const int32_t* __restrict__ pos, int rows, int top_k,
+                                        const uint8_t* __restrict__ idx, int64_t cs, float* __restrict__ scores,
+                                        int64_t ld) {
+    const int r0 = blockIdx.y * kDecScoreRows, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int64_t key0 = (int64_t) blockIdx.x * kDecScoreKeys;
+    __shared__ int64_t s_n;
+    if (threadIdx.x == 0) {
+        int64_t n = 0;
+        for (int i = 0; i < kDecScoreRows && r0 + i < rows; ++i) {
+            const int64_t ni = (int64_t) pos[r0 + i] + 1;
+            if (ni > top_k && ni > n) n = ni;
+        }
+        s_n = n;
+    }
+    __shared__ __align__(16) uint8_t sa[kDecScoreRows * kIdxHeads][kScoreLd];
+    __shared__ __align__(16) uint8_t sb[kDecScoreKeys][kScoreLd];
+    __shared__ float sks[kDecScoreKeys];
+    __syncthreads();
+    if (key0 >= s_n) return;
+    uint32_t kw[kKeyTileLoads<kDecScoreKeys, kDecScoreWarps * 32>];
+    key_tile_load<kDecScoreKeys, kDecScoreWarps * 32>(kw, idx, cs, key0, s_n);
+    for (int i = threadIdx.x; i < kDecScoreRows * kIdxHeads * (kIdxDim / 4); i += kDecScoreWarps * 32) {
+        const int ar = i / (kIdxDim / 4), c = i % (kIdxDim / 4);
+        uint32_t w = 0;
+        if (r0 + ar / kIdxHeads < rows) {
+            const float4 v = *reinterpret_cast<const float4*>(qf + ((size_t) r0 * kIdxHeads + ar) * kIdxDim + 4 * c);
+            w = (uint32_t) to_e4m3(v.x) | (uint32_t) to_e4m3(v.y) << 8 | (uint32_t) to_e4m3(v.z) << 16 |
+                (uint32_t) to_e4m3(v.w) << 24;
+        }
+        *reinterpret_cast<uint32_t*>(&sa[ar][4 * c]) = w;
+    }
+    key_tile_store<kDecScoreKeys, kDecScoreWarps * 32>(kw, sb, sks);
+    __syncthreads();
+    const int g = lane >> 2, t = lane & 3;
+    const int wbase = warp * kDecWarpKeys;
+    float acc[kDecWarpKeys / 8][4] = {};
+#pragma unroll
+    for (int ks = 0; ks < kIdxDim / 32; ++ks) {
+        uint32_t a[4];
+        a[0] = *reinterpret_cast<const uint32_t*>(&sa[g][ks * 32 + 4 * t]);
+        a[1] = *reinterpret_cast<const uint32_t*>(&sa[g + 8][ks * 32 + 4 * t]);
+        a[2] = *reinterpret_cast<const uint32_t*>(&sa[g][ks * 32 + 16 + 4 * t]);
+        a[3] = *reinterpret_cast<const uint32_t*>(&sa[g + 8][ks * 32 + 16 + 4 * t]);
+#pragma unroll
+        for (int j = 0; j < kDecWarpKeys / 8; ++j) {
+            const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&sb[wbase + j * 8 + g][ks * 32 + 4 * t]);
+            const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&sb[wbase + j * 8 + g][ks * 32 + 16 + 4 * t]);
+            mma_e4m3(acc[j], a, b0, b1);
+        }
+    }
+    const int h = g & 3;
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {
+        const int r = r0 + (g >> 2) + 2 * half;
+        const bool live = r < rows && (int64_t) pos[r < rows ? r : 0] + 1 > top_k;
+        const float w = live ? qw[(size_t) r * kIdxHeads + h] : 0.f;
+        const int64_t n = live ? (int64_t) pos[r] + 1 : 0;
+#pragma unroll
+        for (int j = 0; j < kDecWarpKeys / 8; ++j)
+#pragma unroll
+            for (int e = 0; e < 2; ++e) {
+                float v = w * fmaxf(acc[j][2 * half + e], 0.0f);
+                v += __shfl_xor_sync(0xffffffffu, v, 4);
+                v += __shfl_xor_sync(0xffffffffu, v, 8);
+                const int kk = wbase + j * 8 + 2 * t + e;
+                if (h == 0 && key0 + kk < n) scores[(size_t) r * ld + key0 + kk] = v * sks[kk];
+            }
+    }
+}
+
+#if defined(__HIPCC__)
+__device__ void idx_scores_decode_stage_gfx1030(const float* __restrict__ qf, const float* __restrict__ qw,
                                         const int32_t* __restrict__ pos, int rows, int top_k,
                                         const uint8_t* __restrict__ idx, int64_t cs, float* __restrict__ scores,
                                         int64_t ld) {
@@ -856,12 +574,23 @@ __device__ void idx_scores_decode_stage(const float* __restrict__ qf, const floa
     }
 }
 
+#endif
+
 __global__ void __launch_bounds__(kDecScoreWarps * 32, 3) idx_scores_decode_kernel(
     const float* __restrict__ qf, const float* __restrict__ qw, const int32_t* __restrict__ pos, int rows, int top_k,
     const uint8_t* __restrict__ idx, int64_t cs, float* __restrict__ scores, int64_t ld) {
     bk::pdl_wait();
     idx_scores_decode_stage(qf, qw, pos, rows, top_k, idx, cs, scores, ld);
 }
+
+#if defined(__HIPCC__)
+__global__ void __launch_bounds__(kDecScoreWarps * 32, 3) idx_scores_decode_gfx1030_kernel(
+    const float* __restrict__ qf, const float* __restrict__ qw, const int32_t* __restrict__ pos, int rows, int top_k,
+    const uint8_t* __restrict__ idx, int64_t cs, float* __restrict__ scores, int64_t ld) {
+    bk::pdl_wait();
+    idx_scores_decode_stage_gfx1030(qf, qw, pos, rows, top_k, idx, cs, scores, ld);
+}
+#endif
 
 // ---- thin top-k and attention kernel wrappers -------------------------------------------------------------------------
 
@@ -1126,6 +855,37 @@ void idx_prepare(const float* q, const float* kw, int64_t ld_kw, const float* k_
     check("idx_prepare");
 }
 
+namespace {
+
+/// True on gfx103x (RDNA2): those targets have no FP8 MMA, so the dequantized-LDS stages above replace the
+/// mma_e4m3 fragment stages there. Cached per device, like native_mmvq_mx.cu's check.
+bool idx_is_gfx103x_device() {
+#if defined(__HIPCC__)
+    static std::atomic<int> known[64];
+    int dev = -1;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    if (dev < 0 || dev >= 64) return false;
+    int v = known[dev].load(std::memory_order_acquire);
+    if (v == 0) {
+        hipDeviceProp_t prop{};
+        v = (cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
+             std::string_view(prop.gcnArchName).rfind("gfx103", 0) == 0)
+                ? 1
+                : -1;
+        if (v < 0) (void) cudaGetLastError();
+        known[dev].store(v, std::memory_order_release);
+    }
+    return v > 0;
+#else
+    return false;
+#endif
+}
+
+}  // namespace
+
 void idx_scores(const float* qf, const float* qw, const int32_t* pos, int rows, int heads, int top_k, const SdsaCache& c,
                 int64_t max_keys, float* scores, int64_t ld, void* stream) {
     if (rows <= 0 || max_keys <= top_k) return;
@@ -1135,72 +895,36 @@ void idx_scores(const float* qf, const float* qw, const int32_t* pos, int rows, 
     if (rows <= 8) {
         const dim3 grid((unsigned) ((max_keys + kDecScoreKeys - 1) / kDecScoreKeys),
                         (unsigned) ((rows + kDecScoreRows - 1) / kDecScoreRows));
-        bk::launch_pdl(idx_scores_decode_kernel, grid, dim3(kDecScoreWarps * 32), 0, st, qf, qw, pos, rows, top_k, c.idx, cs,
-                       scores, ld);
+        bool launched = false;
+#if defined(__HIPCC__)
+        if (idx_is_gfx103x_device()) {
+            bk::launch_pdl(idx_scores_decode_gfx1030_kernel, grid, dim3(kDecScoreWarps * 32), 0, st, qf, qw, pos, rows,
+                           top_k, c.idx, cs, scores, ld);
+            launched = true;
+        }
+#endif
+        if (!launched)
+            bk::launch_pdl(idx_scores_decode_kernel, grid, dim3(kDecScoreWarps * 32), 0, st, qf, qw, pos, rows, top_k, c.idx,
+                           cs, scores, ld);
     } else {
-        const dim3 grid((unsigned) ((max_keys + kWideKeys - 1) / kWideKeys),
-                        (unsigned) ((rows + kScoreRows - 1) / kScoreRows));
-        bk::launch_pdl(idx_scores_kernel, grid, dim3(kScoreWarps * 32), 0, st, qf, qw, pos, rows, top_k, c.idx, cs, scores,
-                       ld);
+#if defined(__HIPCC__)
+        if (idx_is_gfx103x_device()) {
+            const dim3 grid((unsigned) ((max_keys + kWideKeys - 1) / kWideKeys),
+                            (unsigned) ((rows + kScoreRows - 1) / kScoreRows));
+            bk::launch_pdl(idx_scores_gfx1030_kernel, grid, dim3(kScoreWarps * 32), 0, st, qf, qw, pos, rows, top_k, c.idx, cs,
+                           scores, ld);
+        } else
+#endif
+        {
+            const dim3 grid((unsigned) ((max_keys + kScoreKeys - 1) / kScoreKeys),
+                            (unsigned) ((rows + kScoreRows - 1) / kScoreRows));
+            bk::launch_pdl(idx_scores_kernel, grid, dim3(kScoreWarps * 32), 0, st, qf, qw, pos, rows, top_k, c.idx, cs, scores,
+                           ld);
+        }
     }
     check("idx_scores");
 }
 
-
-void idx_scores_pruned(const float* qf, const float* qw, const int32_t* pos, int rows, int heads, int top_k,
-                       const SdsaCache& c, int64_t max_keys, float* scores, int64_t ld, int32_t* sel, float* thr,
-                       void* top_scr, void* stream) {
-    // Exact-score the first eighth of the key tiles, take each row's top_k threshold there (a lower
-    // bound of the true threshold), then score every tile with blocks whose rigorous score bound is at
-    // or under that threshold written as -inf instead. The caller runs the usual idx_topk over the
-    // full scores afterwards; sel (used here only for the threshold) is overwritten by it.
-    if (rows <= 0 || max_keys <= top_k) return;
-    const cudaStream_t st = (cudaStream_t) stream;
-    const int64_t cs = idx_stride(c);
-    const int64_t ntiles = (max_keys + kScoreKeys - 1) / kScoreKeys;
-    const int64_t ftiles = std::max<int64_t>(33, ntiles / 8);
-    const int64_t fkeys = std::min(max_keys, ftiles * kScoreKeys);
-    idx_scores(qf, qw, pos, rows, heads, top_k, c, fkeys, scores, ld, stream);
-    idx_topk(scores, ld, pos, rows, top_k, fkeys, sel, top_scr, stream);
-    idx_threshold_kernel<<<rows, 128, 0, st>>>(scores, ld, sel, pos, rows, top_k, thr);
-    const dim3 grid((unsigned) ((max_keys + kScoreKeys - 1) / kScoreKeys),
-                    (unsigned) ((rows + kScoreRows - 1) / kScoreRows));
-    bk::launch_pdl(idx_scores_pruned_kernel, grid, dim3(kScoreWarps * 32), 0, st, qf, qw, pos, rows, top_k, c.idx, cs,
-                   scores, ld, thr, fkeys);
-    check("idx_scores_pruned");
-}
-
-
-void idx_scores_approx(const float* qf, const float* qw, const int32_t* pos, int rows, int heads, int top_k,
-                       const SdsaCache& c, int64_t max_keys, float* scores, int64_t ld, int32_t* sel, float* thr,
-                       float* blkmax, void* top_scr, void* stream) {
-    // Approximate-prefilter scoring: exact scores for every 8th key, per-block maxima scaled by a
-    // safety factor (BASALT_IDX_APPROX_F, default 1.5), then an exact rescore of the blocks that can
-    // still win. `scores` first holds the coarse layout [rows][ceil(max_keys/8)], then the full one.
-    // sel is scratch for the coarse threshold (the caller's idx_topk overwrites it).
-    if (rows <= 0 || max_keys <= top_k) return;
-    static const float factor = []() {
-        const char* e = std::getenv("BASALT_IDX_APPROX_F");
-        return e ? std::strtof(e, nullptr) : 1.5f;
-    }();
-    const cudaStream_t st = (cudaStream_t) stream;
-    const int64_t cs = idx_stride(c);
-    const int64_t ncoarse = (max_keys + 7) / 8;
-    const int64_t nblocks = (max_keys + kScoreKeys - 1) / kScoreKeys;
-    int32_t* spos = reinterpret_cast<int32_t*>(blkmax + (size_t) rows * nblocks);
-    const dim3 cgrid((unsigned) ((ncoarse + kScoreKeys - 1) / kScoreKeys),
-                     (unsigned) ((rows + kScoreRows - 1) / kScoreRows));
-    bk::launch_pdl(idx_coarse_kernel, cgrid, dim3(kScoreWarps * 32), 0, st, qf, qw, pos, rows, top_k, c.idx, cs,
-                   scores, ncoarse);
-    idx_blockmax_kernel<<<rows, 128, 0, st>>>(scores, ncoarse, rows, nblocks, ncoarse, factor, blkmax, spos, pos);
-    idx_topk(scores, ncoarse, spos, rows, top_k, ncoarse, sel, top_scr, stream);
-    idx_threshold_kernel<<<rows, 128, 0, st>>>(scores, ncoarse, sel, spos, rows, top_k, thr);
-    const dim3 rgrid((unsigned) ((max_keys + kScoreKeys - 1) / kScoreKeys),
-                     (unsigned) ((rows + kScoreRows - 1) / kScoreRows));
-    bk::launch_pdl(idx_scores_rescore_kernel, rgrid, dim3(kScoreWarps * 32), 0, st, qf, qw, pos, rows, top_k, c.idx, cs,
-                   scores, ld, blkmax, thr, nblocks, max_keys);
-    check("idx_scores_approx");
-}
 
 size_t idx_topk_scratch_bytes(int rows, int top_k, int64_t max_keys) {
     if (max_keys < kTopChunkMinKeys) return 0;

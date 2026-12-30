@@ -200,18 +200,8 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
         const int pass = (int) std::max<int64_t>(1, std::min<int64_t>(w.pass, w.score_cap / std::max<int64_t>(kb, 1)));
         for (int r0 = row0; r0 < row0 + nrows; r0 += pass) {   // the scores' scratch holds a pass
             const int n = std::min(pass, row0 + nrows - r0);
-            static const bool prune_on = []() { const char* e = std::getenv("BASALT_IDX_PRUNE"); return e && e[0] == '1'; }();  // opt-in: measured neutral
-            static const bool approx_on = []() { const char* e = std::getenv("BASALT_IDX_APPROX"); return e && e[0] == '1'; }();
-            if (!use_q8 && approx_on && kb >= 65536) {
-                idx_scores_approx(w.qf + (size_t) r0 * H * g_.idx_dim, w.qw + (size_t) r0 * H, pos + r0, n, H, g_.top_k, sc, kb,
-                                  w.scores, kb, w.sel, w.idx_thr, w.blkmax, w.top_scr, stream_);
-            } else if (!use_q8 && prune_on && kb >= 65536) {
-                idx_scores_pruned(w.qf + (size_t) r0 * H * g_.idx_dim, w.qw + (size_t) r0 * H, pos + r0, n, H, g_.top_k, sc, kb,
-                                  w.scores, kb, w.sel, w.idx_thr, w.top_scr, stream_);
-            } else {
-                idx_scores(w.qf + (size_t) r0 * H * g_.idx_dim, w.qw + (size_t) r0 * H, pos + r0, n, H, g_.top_k, sc, kb, w.scores,
-                           kb, stream_);
-            }
+            idx_scores(w.qf + (size_t) r0 * H * g_.idx_dim, w.qw + (size_t) r0 * H, pos + r0, n, H, g_.top_k, sc, kb, w.scores,
+                       kb, stream_);
             idx_topk(w.scores, kb, pos + r0, n, g_.top_k, kb, w.sel, w.top_scr, stream_);
             if (use_q8)
                 sdsa_attend_q8_1(w.proj + (size_t) r0 * ld, ld, pos + r0, w.sel, n, g_.n_head, g_.top_k, scale, sc, kb,
@@ -229,10 +219,16 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
         int64_t most = 1;
         for (const Seg& sg : segs_) {
             const SdsaCache& sc = seg_cache(sg, state);
-            idx_scores(w.qf + (size_t) sg.row0 * H * g_.idx_dim, w.qw + (size_t) sg.row0 * H, pos + sg.row0, sg.rows, H, g_.top_k,
-                       sc, sg.keys, w.scores, sg.keys, stream_);
-            idx_topk(w.scores, sg.keys, pos + sg.row0, sg.rows, g_.top_k, sg.keys, w.sel + (size_t) sg.row0 * g_.top_k, w.top_scr,
-                     stream_);
+            // the scores scratch holds score_cap floats: chunk the segment's rows so rows * keys fits it
+            const int spass = (int) std::max<int64_t>(1, std::min<int64_t>(sg.rows, w.score_cap / std::max<int64_t>(sg.keys, 1)));
+            for (int64_t off = 0; off < sg.rows; off += spass) {
+                const int n = (int) std::min<int64_t>(spass, sg.rows - off);
+                const int64_t r0 = sg.row0 + off;
+                idx_scores(w.qf + (size_t) r0 * H * g_.idx_dim, w.qw + (size_t) r0 * H, pos + r0, n, H, g_.top_k,
+                           sc, sg.keys, w.scores, sg.keys, stream_);
+                idx_topk(w.scores, sg.keys, pos + r0, n, g_.top_k, sg.keys, w.sel + (size_t) r0 * g_.top_k, w.top_scr,
+                         stream_);
+            }
             most = std::max(most, sg.keys);
         }
         const SdsaCache& c0 = seg_cache(segs_[0], state);

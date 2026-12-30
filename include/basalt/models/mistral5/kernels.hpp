@@ -268,18 +268,6 @@ void idx_scores(const float* qf, const float* qw, const int32_t* pos, int rows, 
 /// Each scored row's top_k keys (the larger score first; the lower position wins a tie) into sel [rows][top_k], in
 /// position order; a row with at most top_k keys takes keys 0..pos[r]. `max_keys` bounds pos[r] + 1. A long row among few
 /// is selected in two stages over several blocks, with the same result as one block.
-/// idx_scores with exact block pruning (see sdsa.cu): identical scores except pruned tiles read -inf,
-/// which cannot hold a selected key. `sel` is scratch here (the caller's idx_topk overwrites it);
-/// `thr` holds `rows` safe thresholds.
-void idx_scores_pruned(const float* qf, const float* qw, const int32_t* pos, int rows, int heads, int top_k,
-                       const SdsaCache& c, int64_t max_keys, float* scores, int64_t ld, int32_t* sel, float* thr,
-                       void* top_scr, void* stream);
-/// Approximate-prefilter scoring (see sdsa.cu): exact scores for every 8th key, then an exact
-/// rescore of the 64-key blocks that can still win. `sel` is scratch here (the caller's idx_topk
-/// overwrites it); `blkmax` holds rows x ceil(max_keys/64) block estimates plus a tail of ints.
-void idx_scores_approx(const float* qf, const float* qw, const int32_t* pos, int rows, int heads, int top_k,
-                       const SdsaCache& c, int64_t max_keys, float* scores, int64_t ld, int32_t* sel, float* thr,
-                       float* blkmax, void* top_scr, void* stream);
 void idx_topk(const float* scores, int64_t ld, const int32_t* pos, int rows, int top_k, int64_t max_keys, int32_t* sel,
               void* scratch, void* stream);
 /// Bytes of scratch for idx_topk with at most `rows` rows and `max_keys` keys: the candidates of a long row split over blocks.
