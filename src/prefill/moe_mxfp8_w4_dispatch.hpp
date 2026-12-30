@@ -64,17 +64,17 @@ inline bool w4_wmma_eligible(const Product& p, const WmmaTile& t) {
     return p.prefer_w4_wmma && p.w_mxfp4 && wmma_eligible(p, t);
 }
 inline bool w4_fast_eligible(const Product& p) {
-    return p.w_mxfp4 && wmma_eligible(p, kW4FastGfx1030);
+    return !p.w_by_cols && p.w_mxfp4 && wmma_eligible(p, kW4FastGfx1030);
 }
 inline bool mx8_fast_eligible(const Product& p) {
     // The tiled kernel's MXFP8 form: ReLU2 dense/shared products (the plain products have the WMMA kernel).
-    return !p.w_mxfp4 && p.relu2_act && p.w_cols % 128 == 0 && wmma_eligible(p, kW4FastGfx1030);
+    return !p.w_by_cols && !p.w_mxfp4 && p.relu2_act && p.w_cols % 128 == 0 && wmma_eligible(p, kW4FastGfx1030);
 }
 inline bool w4_big_eligible(const Product& p) {
-    return p.w_mxfp4 && wmma_eligible(p, kW4BigGfx1030);
+    return !p.w_by_cols && p.w_mxfp4 && wmma_eligible(p, kW4BigGfx1030);
 }
 inline bool mx8_big_eligible(const Product& p) {
-    return !p.w_mxfp4 && p.relu2_act && p.w_cols % 128 == 0 && wmma_eligible(p, kW4BigGfx1030);
+    return !p.w_by_cols && !p.w_mxfp4 && p.relu2_act && p.w_cols % 128 == 0 && wmma_eligible(p, kW4BigGfx1030);
 }
 /// Rows per expert (estimate): the big tile pays off once experts carry enough rows to fill it.
 inline bool w4_big_worth(const Product& p) {
