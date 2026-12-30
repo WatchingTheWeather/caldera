@@ -1716,6 +1716,17 @@ bool gr_up_mix_t(const uint16_t* lo16, const uint16_t* w_up, const RT* R, const 
     if (!al(lo16, 16) || !al(w_up, 16) || !al(R, 8) || !al(rs, 16) || !al(w_norm, 8) || !al(mixed, 8) ||
         !al(mixed16, 4) || !al(mixed_h, 4) || !al(mixed16_lo, 4))
         return false;
+#if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
+    {
+        int dev = 0;
+        cudaDeviceProp prop{};
+        if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess && prop.major == 10 &&
+            prop.minor >= 3)
+            return false;   // gfx103x: the fused WMMA form measures ~3.7x slower than bf16_w + gr_mix_r
+                            // (prefill_hc_up_mix_test's bench on gfx1030) and the two steps are bitwise
+                            // identical there; let the caller take them.
+    }
+#endif
     if (T <= 0) return true;
     const dim3 grid(N / UM_BD, (unsigned) ((T + UM_BM - 1) / UM_BM));
     const size_t um_smem = []() -> size_t {
