@@ -34,7 +34,7 @@ inline long sync_timeout_s() {
     return v;
 }
 inline bool sync_is_gfx103x() {
-#if defined(__HIPCC__)
+#if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
     static std::atomic<int> known[64];
     int dev = -1;
     if (cudaGetDevice(&dev) != cudaSuccess) {

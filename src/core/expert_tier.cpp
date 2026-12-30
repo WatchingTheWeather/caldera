@@ -59,7 +59,7 @@ inline long land_timeout_s() {
     return v;
 }
 inline bool land_is_gfx103x() {
-#if defined(__HIPCC__)
+#if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
     static std::atomic<int> known[64];
     int dev = -1;
     if (cudaGetDevice(&dev) != cudaSuccess) {
@@ -2061,7 +2061,7 @@ void ExpertTier::restore(bool ranked_too) {
                 if (!place(ranked(l, k))) break;
         } else {
             // With multi-class VRAM slots, a larger expert may find no empty fitting slot while smaller empty slots remain:
-            // never let restore() evict an already-resident expert — only place when an empty fitting slot exists.
+            // never let restore() evict an already-resident expert â€” only place when an empty fitting slot exists.
             const auto has_empty_for = [&](int e) {
                 const uint64_t need = blob_bytes_at(l, e);
                 for (int64_t s = lo; s < lo + live_n(l); ++s)
