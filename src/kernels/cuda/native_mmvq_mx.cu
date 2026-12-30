@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 
 namespace basalt::kernels {
 namespace {
@@ -70,6 +71,29 @@ int device_sms(cudaStream_t stream) {
     }
     return v > 0 ? v : 0;
 }
+
+#if defined(__HIPCC__)
+bool is_gfx103x_device() {
+    static std::atomic<int> known[64];
+    int dev = -1;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    if (dev < 0 || dev >= 64) return false;
+    int v = known[dev].load(std::memory_order_acquire);
+    if (v == 0) {
+        hipDeviceProp_t prop{};
+        v = (cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
+             std::string_view(prop.gcnArchName).rfind("gfx103", 0) == 0)
+                ? 1
+                : -1;
+        if (v < 0) (void) cudaGetLastError();
+        known[dev].store(v, std::memory_order_release);
+    }
+    return v > 0;
+}
+#endif
 
 #if defined(__HIPCC__)
 __device__ __forceinline__ uint4 ld_cs_u4(const void* p) {
@@ -359,6 +383,62 @@ __global__ void __launch_bounds__(512) mx_mmvq_rows_kernel(const uint8_t* __rest
                                               x_col_words, 0, row0, 0, (int) threadIdx.x, s_part, list + (int64_t) c * cap);
 }
 
+#if defined(__HIPCC__)
+// RDNA2 (gfx103x) has no matrix cores: the fragment stage above emulates m16n8k16 in scalar code
+// (operand shuffles and f16 conversions per element, VGPR=256). This warp-per-output-row form streams
+// each MXFP8 weight row once for all columns: lane l owns k = 4l..4l+3 of every 128-wide superblock,
+// dequantizes its 4 codes once, and FMAs them against every column's Q8_1 codes. Products are exact
+// (E4M3 and int8 codes are exact in fp32; the scales are powers of two / fp16-exact); only the
+// summation order differs from the fragment tree, so results match the MMA path to fp32 rounding.
+// Per-column results are independent of NC, so multi-column calls stay bitwise identical to
+// single-column calls (the multi_exact contract).
+template <int NC>
+__global__ void __launch_bounds__(256) mx_mmvq_gfx1030_kernel(const uint8_t* __restrict__ W, const uint32_t* __restrict__ X,
+                                                             float* __restrict__ Y, int n_in, int n_out, int ncols) {
+    pdl_launch_dependents();
+    pdl_wait();
+    const int warp = (int) threadIdx.x >> 5, lane = (int) threadIdx.x & 31;
+    const int row = (int) blockIdx.x * 8 + warp;
+    const int64_t rb = (int64_t) n_in / 128 * kMxBlock;
+    const uint8_t* wr = W + (int64_t) row * rb;
+    const int64_t x_col_words = (int64_t) (n_in / 32) * 9;
+    const int blk = lane >> 3;        // lane's 32-wide sub-block within the superblock
+    const int woff = lane & 7;        // lane's code word within that sub-block
+    float acc[NC] = {};
+    const int nsb = n_in / 128;
+    for (int sb = 0; sb < nsb; ++sb) {
+        const uint8_t* base = wr + (int64_t) sb * kMxBlock;
+        const float ws = mxmma::ue8m0_f32(__ldg(base + blk));
+        const uint32_t wc = __ldg(reinterpret_cast<const uint32_t*>(base + 4 + 4 * lane));
+        const uint32_t h0 = mxmma::e4m3x2_half2(wc & 0xFFFFu);
+        const uint32_t h1 = mxmma::e4m3x2_half2(wc >> 16);
+        const float wf[4] = {__half2float(__ushort_as_half((unsigned short) h0)) * ws,
+                             __half2float(__ushort_as_half((unsigned short) (h0 >> 16))) * ws,
+                             __half2float(__ushort_as_half((unsigned short) h1)) * ws,
+                             __half2float(__ushort_as_half((unsigned short) (h1 >> 16))) * ws};
+        const int xb = 4 * sb + blk;  // lane's Q8_1 block index
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            if (c >= ncols) break;
+            const uint32_t* xbp = X + (int64_t) c * x_col_words + 9 * xb;
+            const float xs = __half2float(__ushort_as_half((unsigned short) __ldg(xbp)));
+            const uint32_t xc = __ldg(xbp + 1 + woff);
+#pragma unroll
+            for (int j = 0; j < 4; ++j)
+                acc[c] = fmaf(wf[j], (float) (int8_t) (xc >> (8 * j)) * xs, acc[c]);
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+        if (c >= ncols) break;
+        float v = acc[c];
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+        if (lane == 0) Y[(int64_t) c * n_out + row] = v;
+    }
+}
+#endif
+
 template <int TY>
 void launch(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
     if (n_in <= 0 || n_in % (TY == 46 ? 128 : 32) != 0)
@@ -379,6 +459,27 @@ void launch(const void* weights, const void* x_q8_1, float* y, int n_in, int n_o
     const auto* x = static_cast<const uint32_t*>(x_q8_1);
     const auto s = static_cast<cudaStream_t>(stream);
     if constexpr (TY == 46) {
+#if defined(__HIPCC__)
+        if (ncols <= 16 && is_gfx103x_device()) {
+            const dim3 grid8((unsigned) (n_out / 8));
+            const auto* w8 = static_cast<const uint8_t*>(weights);
+            const auto* x8 = static_cast<const uint32_t*>(x_q8_1);
+            if (ncols <= 1)
+                launch_pdl(mx_mmvq_gfx1030_kernel<1>, grid8, dim3(256), 0, s, w8, x8, y, n_in, n_out, ncols);
+            else if (ncols <= 2)
+                launch_pdl(mx_mmvq_gfx1030_kernel<2>, grid8, dim3(256), 0, s, w8, x8, y, n_in, n_out, ncols);
+            else if (ncols <= 4)
+                launch_pdl(mx_mmvq_gfx1030_kernel<4>, grid8, dim3(256), 0, s, w8, x8, y, n_in, n_out, ncols);
+            else if (ncols <= 8)
+                launch_pdl(mx_mmvq_gfx1030_kernel<8>, grid8, dim3(256), 0, s, w8, x8, y, n_in, n_out, ncols);
+            else
+                launch_pdl(mx_mmvq_gfx1030_kernel<16>, grid8, dim3(256), 0, s, w8, x8, y, n_in, n_out, ncols);
+            const cudaError_t e = cudaGetLastError();
+            if (e != cudaSuccess)
+                throw std::runtime_error(std::string("native MXFP8 MMVQ (gfx1030) launch: ") + cudaGetErrorString(e));
+            return;
+        }
+#endif
         const int sms = device_sms(s);
         const int blocks = row_blocks * y_tiles;
         // Wave-fit warp and row-block selection from SM count and K length:
