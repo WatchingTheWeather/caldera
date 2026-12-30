@@ -109,9 +109,13 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
     }
     w.ex_rows = share ? scratch : f(pairs);
     // a window's passes are its rows; a prompt slice's as many rows as 64 MiB of scores hold (up to 1,024)
-    w.score_cap = std::max<int64_t>((int64_t) std::min(R, kRows) * context, chunk ? (int64_t) 1 << 24 : 0);
+    w.score_cap = std::min<int64_t>(std::max<int64_t>((int64_t) std::min(R, kRows) * context, chunk ? (int64_t) 1 << 24 : 0),
+                                     (int64_t) 1 << 26);   // cap the scores scratch at 256 MiB: at 500k ctx the uncapped
+                                                            // formula reserves ~2 GiB of VRAM and forces expert-tier lending
     w.pass = batch ? kRows : (int) std::min<int64_t>(R, std::max<int64_t>(kRows, std::min<int64_t>(1024, w.score_cap / g.top_k)));
     w.scores = temp(w.score_cap, w.upd);
+    w.idx_thr = f(w.pass > 0 ? w.pass : 1);
+    w.blkmax = f((int64_t) (w.pass > 0 ? w.pass : 1) * (((context + 63) / 64) + 1));
     w.sel = (int32_t*) a((size_t) (batch ? R : w.pass) * g.top_k * 4);   // a batch window's rows' picks side by side
     w.attn_scr = a(attn_scratch_bytes(batch ? R : std::min(w.pass, kRows), g.n_head, g.top_k, context));   // windows only: a chunk's rows take sdsa_attend_rows
     w.top_scr = a(std::max<size_t>(idx_topk_scratch_bytes(batch ? R : w.pass, g.top_k, context), 256));
