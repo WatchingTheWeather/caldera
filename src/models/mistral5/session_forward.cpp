@@ -15,6 +15,7 @@
 #include "models/mistral5/prompt.hpp"
 
 #include <cmath>
+#include <cstdlib>
 #include <utility>
 
 namespace basalt::models::mistral5 {
@@ -199,8 +200,18 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
         const int pass = (int) std::max<int64_t>(1, std::min<int64_t>(w.pass, w.score_cap / std::max<int64_t>(kb, 1)));
         for (int r0 = row0; r0 < row0 + nrows; r0 += pass) {   // the scores' scratch holds a pass
             const int n = std::min(pass, row0 + nrows - r0);
-            idx_scores(w.qf + (size_t) r0 * H * g_.idx_dim, w.qw + (size_t) r0 * H, pos + r0, n, H, g_.top_k, sc, kb, w.scores,
-                       kb, stream_);
+            static const bool prune_on = []() { const char* e = std::getenv("BASALT_IDX_PRUNE"); return e && e[0] == '1'; }();  // opt-in: measured neutral
+            static const bool approx_on = []() { const char* e = std::getenv("BASALT_IDX_APPROX"); return e && e[0] == '1'; }();
+            if (!use_q8 && approx_on && kb >= 65536) {
+                idx_scores_approx(w.qf + (size_t) r0 * H * g_.idx_dim, w.qw + (size_t) r0 * H, pos + r0, n, H, g_.top_k, sc, kb,
+                                  w.scores, kb, w.sel, w.idx_thr, w.blkmax, w.top_scr, stream_);
+            } else if (!use_q8 && prune_on && kb >= 65536) {
+                idx_scores_pruned(w.qf + (size_t) r0 * H * g_.idx_dim, w.qw + (size_t) r0 * H, pos + r0, n, H, g_.top_k, sc, kb,
+                                  w.scores, kb, w.sel, w.idx_thr, w.top_scr, stream_);
+            } else {
+                idx_scores(w.qf + (size_t) r0 * H * g_.idx_dim, w.qw + (size_t) r0 * H, pos + r0, n, H, g_.top_k, sc, kb, w.scores,
+                           kb, stream_);
+            }
             idx_topk(w.scores, kb, pos + r0, n, g_.top_k, kb, w.sel, w.top_scr, stream_);
             if (use_q8)
                 sdsa_attend_q8_1(w.proj + (size_t) r0 * ld, ld, pos + r0, w.sel, n, g_.n_head, g_.top_k, scale, sc, kb,
