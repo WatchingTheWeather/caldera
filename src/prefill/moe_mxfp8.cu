@@ -1879,6 +1879,16 @@ bool is_gfx12_device() {
     return v;
 }
 
+bool is_gfx1030_device() {
+    static const bool v = []() {
+        int dev = 0;
+        hipDeviceProp_t prop{};
+        if (hipGetDevice(&dev) != hipSuccess || hipGetDeviceProperties(&prop, dev) != hipSuccess) return false;
+        return detail::is_gfx103x_arch(prop.gcnArchName);
+    }();
+    return v;
+}
+
 #if defined(BASALT_MXFP4_WMMA_GFX1101)
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
 // Two wave32 fragments cover 16 rows by one 32-column MX output scaling group.
@@ -1988,6 +1998,322 @@ __global__ __launch_bounds__(64) void w4_wmma_gfx1101_kernel(Product p) {
 }
 
 #endif
+
+// RDNA2 (gfx1030) has no WMMA: a tiled W4A8 kernel with LDS-staged dequantized operands and register blocking.
+// One block computes a 16-row x 64-col tile; activations and weights are dequantized to FP32 in LDS once per
+// 32-wide MX group (conversions amortized over the tile instead of per output element) and each thread holds
+// 4 output accumulators for one row. LDS rows are padded to 33 floats so the column reads stay conflict-free.
+constexpr int kW4FastRows = 16, kW4FastCols = 64, kW4FastGroup = 32;
+constexpr int kW4FastTiles = kBlockTokensW4 / kW4FastRows;   // row tiles per 96-row block
+
+template <bool W4>
+__global__ __launch_bounds__(256, 2) void w4_fast_gfx1030_kernel(Product p) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1030__)
+    constexpr int kBT = W4 ? kBlockTokensW4 : kBlockTokens;       // rows per planned GEMM block
+    constexpr int kTiles = kBT / kW4FastRows;                     // row tiles per planned block
+    __shared__ float sa[kW4FastRows][kW4FastGroup + 1];
+    __shared__ float sw[kW4FastCols][kW4FastGroup + 1];
+    __shared__ float asc[kW4FastRows];
+    __shared__ float wsc[kW4FastCols];
+    __shared__ float lutf[16];
+    __shared__ float st[kW4FastRows][kW4FastCols];
+    const int tid = (int) threadIdx.x;
+    if (tid < 16) {
+        static constexpr float kE[16] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+                                         -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f};
+        lutf[tid] = kE[tid];
+    }
+    const int blk = (int) blockIdx.y / kTiles;
+    if (blk >= p.blk_off[p.n]) return;
+    int lo = 0, hi = p.n - 1;
+    while (lo < hi) {
+        const int mid = (lo + hi + 1) / 2;
+        if (p.blk_off[mid] <= blk) lo = mid;
+        else hi = mid - 1;
+    }
+    const int e = lo;
+    const int64_t row0 = (int64_t) p.bounds[e] + (blk - p.blk_off[e]) * (int64_t) kBT +
+                         ((int) blockIdx.y % kTiles) * kW4FastRows;
+    const int valid = (int) max((int64_t) 0, min((int64_t) kW4FastRows, (int64_t) p.bounds[e + 1] - row0));
+    if (valid <= 0) return;
+    const int col0 = (int) blockIdx.x * kW4FastCols;
+    const uint8_t* blob = p.blobs ? reinterpret_cast<const uint8_t*>(p.blobs[e]) : p.base + (size_t) e * p.stride;
+    const uint8_t* wbase = blob + p.w_off;
+    const int64_t row_bytes = W4 ? (p.w_cols / 32) * 17 : (p.w_cols / 128) * 132;
+    const auto* ac = static_cast<const uint8_t*>(p.act);
+    const auto* ascales = ac + scale_off(p.act_rows, p.w_cols);
+    const int64_t nb = p.w_cols / 32;
+    const int trow = tid >> 4, tc4 = tid & 15;
+    float acc[4] = {};
+    __syncthreads();   // lutf ready (the early returns above are block-uniform)
+    for (int64_t g = 0; g < nb; ++g) {
+        // Stage activation codes of this group, dequantized to FP32 in LDS.
+        {
+            const int lr = tid >> 4, koff = (tid & 15) * 2;
+            const int64_t gr = row0 + lr;
+            if (lr < valid) {
+                const int64_t ar = p.ids ? p.ids[gr] : gr;
+                uint16_t u;
+                __builtin_memcpy(&u, ac + ar * p.w_cols + g * kW4FastGroup + koff, 2);
+                sa[lr][koff] = e4m3_to_f32((uint8_t) u);
+                sa[lr][koff + 1] = e4m3_to_f32((uint8_t) (u >> 8));
+            } else {
+                sa[lr][koff] = 0.0f;
+                sa[lr][koff + 1] = 0.0f;
+            }
+            if (tid < kW4FastRows) {
+                const int64_t gr2 = row0 + tid;
+                asc[tid] = tid < valid ? ue8m0_to_f32(ascales[(p.ids ? p.ids[gr2] : gr2) * nb + g]) : 0.0f;
+            }
+        }
+        // Stage this group's weights, dequantized to FP32 in LDS.
+        if constexpr (W4) {
+            // MXFP4: one scale byte + 16 packed bytes per 32 values.
+            const int col = tid >> 2, boff = (tid & 3) * 4;
+            uint32_t u;
+            __builtin_memcpy(&u, wbase + (size_t) (col0 + col) * row_bytes + g * 17 + 1 + boff, 4);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const uint8_t q = (uint8_t) (u >> (8 * i));
+                sw[col][boff + i] = lutf[q & 15];
+                sw[col][kW4FastGroup / 2 + boff + i] = lutf[q >> 4];
+            }
+            if (tid < kW4FastCols)
+                wsc[tid] = ue8m0_to_f32(wbase[(size_t) (col0 + tid) * row_bytes + g * 17]);
+        } else {
+            // MXFP8: 128-value blocks (4 scale bytes + 128 E4M3 codes); this group is one scale's 32 codes.
+            const int b128 = (int) (g >> 2), sub = (int) (g & 3);
+#pragma unroll
+            for (int rep = 0; rep < 2; ++rep) {
+                const int chunk = tid + rep * 256;
+                const int col = chunk >> 3, koff = (chunk & 7) * 4;
+                uint32_t u;
+                __builtin_memcpy(&u, wbase + (size_t) (col0 + col) * row_bytes + b128 * 132 + 4 + sub * 32 + koff, 4);
+#pragma unroll
+                for (int i = 0; i < 4; ++i) sw[col][koff + i] = e4m3_to_f32((uint8_t) (u >> (8 * i)));
+            }
+            if (tid < kW4FastCols)
+                wsc[tid] = ue8m0_to_f32(wbase[(size_t) (col0 + tid) * row_bytes + b128 * 132 + sub]);
+        }
+        __syncthreads();
+        float sub[4] = {};
+        const float a_scale = asc[trow];
+        for (int k = 0; k < kW4FastGroup; ++k) {
+            const float a = sa[trow][k];
+#pragma unroll
+            for (int c = 0; c < 4; ++c) sub[c] = fmaf(a, sw[tc4 * 4 + c][k], sub[c]);
+        }
+#pragma unroll
+        for (int c = 0; c < 4; ++c) acc[c] = fmaf(sub[c], a_scale * wsc[tc4 * 4 + c], acc[c]);
+        __syncthreads();
+    }
+    if (p.relu2_act) {
+        const float cap = p.relu2_cap;
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            const float v = fmaxf(cap * tanhf(acc[c] / cap), 0.0f);
+            st[trow][tc4 * 4 + c] = v * v;
+        }
+        __syncthreads();
+        auto* qc = static_cast<uint8_t*>(p.relu2_act);
+        auto* qs = qc + scale_off(p.relu2_rows, p.w_rows);
+        constexpr int kGroups = kW4FastCols / 32;   // MXFP8 scale groups per row tile
+        const int t32 = tid & 31, grp = tid >> 5;
+        for (int i = grp; i < valid * kGroups; i += 8) {
+            const int r = i / kGroups, cg = i % kGroups;
+            const int cl = cg * 32 + t32;
+            const float h = st[r][cl];
+            float amax = fabsf(h);
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+            const int64_t gr = row0 + r;
+            const int64_t dr = p.dst_ids ? p.dst_ids[gr] : gr;
+            const uint8_t sc = f32_to_ue8m0(amax);
+            const float inv = (amax > 0.0f) ? (1.0f / ue8m0_to_f32(sc)) : 0.0f;
+            qc[dr * p.w_rows + col0 + cl] = f32_to_e4m3(h * inv);
+            if (t32 == 0) qs[dr * (p.w_rows / 32) + (col0 + cl) / 32] = sc;
+        }
+        return;
+    }
+    if (trow < valid) {
+        const int64_t gr = row0 + trow;
+        const int64_t dr = p.dst_ids ? p.dst_ids[gr] : gr;
+        float* dst = p.dst + dr * p.ld_dst + col0 + tc4 * 4;
+#pragma unroll
+        for (int c = 0; c < 4; ++c) dst[c] = acc[c];
+    }
+#else
+    (void) p;
+#if defined(__HIP_DEVICE_COMPILE__)
+    __builtin_trap();   // The host must never launch this code object on a different architecture.
+#endif
+#endif
+}
+
+// Big-tile form for well-populated experts: a 32-row x 128-col tile with 4x4 register blocking
+// (16 accumulators per thread; 8 LDS loads per 16 FMAs in the inner loop).
+constexpr int kW4BigRows = 32, kW4BigCols = 128, kW4BigGroup = 32;
+
+template <bool W4>
+__global__ __launch_bounds__(256, 2) void w4_big_gfx1030_kernel(Product p) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1030__)
+    constexpr int kBT = W4 ? kBlockTokensW4 : kBlockTokens;
+    constexpr int kTiles = kBT / kW4BigRows;
+    __shared__ float sa[kW4BigRows][kW4BigGroup + 1];
+    __shared__ float sw[kW4BigCols][kW4BigGroup + 1];
+    __shared__ float asc[kW4BigRows];
+    __shared__ float wsc[kW4BigCols];
+    __shared__ float lutf[16];
+    __shared__ float st[kW4BigRows][kW4BigCols];
+    const int tid = (int) threadIdx.x;
+    if (tid < 16) {
+        static constexpr float kE[16] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+                                         -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f};
+        lutf[tid] = kE[tid];
+    }
+    const int blk = (int) blockIdx.y / kTiles;
+    if (blk >= p.blk_off[p.n]) return;
+    int lo = 0, hi = p.n - 1;
+    while (lo < hi) {
+        const int mid = (lo + hi + 1) / 2;
+        if (p.blk_off[mid] <= blk) lo = mid;
+        else hi = mid - 1;
+    }
+    const int e = lo;
+    const int64_t row0 = (int64_t) p.bounds[e] + (blk - p.blk_off[e]) * (int64_t) kBT +
+                         ((int) blockIdx.y % kTiles) * kW4BigRows;
+    const int valid = (int) max((int64_t) 0, min((int64_t) kW4BigRows, (int64_t) p.bounds[e + 1] - row0));
+    if (valid <= 0) return;
+    const int col0 = (int) blockIdx.x * kW4BigCols;
+    const uint8_t* blob = p.blobs ? reinterpret_cast<const uint8_t*>(p.blobs[e]) : p.base + (size_t) e * p.stride;
+    const uint8_t* wbase = blob + p.w_off;
+    const int64_t row_bytes = W4 ? (p.w_cols / 32) * 17 : (p.w_cols / 128) * 132;
+    const auto* ac = static_cast<const uint8_t*>(p.act);
+    const auto* ascales = ac + scale_off(p.act_rows, p.w_cols);
+    const int64_t nb = p.w_cols / 32;
+    const int rb = (tid >> 5) * 4, cb = (tid & 31) * 4;
+    float acc[4][4] = {};
+    __syncthreads();   // lutf ready (the early returns above are block-uniform)
+    for (int64_t g = 0; g < nb; ++g) {
+        // Stage activation codes of this group, dequantized to FP32 in LDS.
+        {
+            const int lr = tid >> 3, koff = (tid & 7) * 4;
+            const int64_t gr = row0 + lr;
+            if (lr < valid) {
+                const int64_t ar = p.ids ? p.ids[gr] : gr;
+                uint32_t u;
+                __builtin_memcpy(&u, ac + ar * p.w_cols + g * kW4BigGroup + koff, 4);
+#pragma unroll
+                for (int i = 0; i < 4; ++i)
+                    sa[lr][koff + i] = e4m3_to_f32((uint8_t) (u >> (8 * i)));
+            } else {
+#pragma unroll
+                for (int i = 0; i < 4; ++i) sa[lr][koff + i] = 0.0f;
+            }
+            if (tid < kW4BigRows) {
+                const int64_t gr2 = row0 + tid;
+                asc[tid] = tid < valid ? ue8m0_to_f32(ascales[(p.ids ? p.ids[gr2] : gr2) * nb + g]) : 0.0f;
+            }
+        }
+        // Stage this group's weights, dequantized to FP32 in LDS.
+        if constexpr (W4) {
+#pragma unroll
+            for (int rep = 0; rep < 2; ++rep) {
+                const int chunk = tid + rep * 256;
+                const int col = chunk >> 2, boff = (chunk & 3) * 4;
+                uint32_t u;
+                __builtin_memcpy(&u, wbase + (size_t) (col0 + col) * row_bytes + g * 17 + 1 + boff, 4);
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const uint8_t q = (uint8_t) (u >> (8 * i));
+                    sw[col][boff + i] = lutf[q & 15];
+                    sw[col][kW4BigGroup / 2 + boff + i] = lutf[q >> 4];
+                }
+            }
+            if (tid < kW4BigCols)
+                wsc[tid] = ue8m0_to_f32(wbase[(size_t) (col0 + tid) * row_bytes + g * 17]);
+        } else {
+            const int b128 = (int) (g >> 2), sub = (int) (g & 3);
+#pragma unroll
+            for (int rep = 0; rep < 4; ++rep) {
+                const int chunk = tid + rep * 256;
+                const int col = chunk >> 3, koff = (chunk & 7) * 4;
+                uint32_t u;
+                __builtin_memcpy(&u, wbase + (size_t) (col0 + col) * row_bytes + b128 * 132 + 4 + sub * 32 + koff, 4);
+#pragma unroll
+                for (int i = 0; i < 4; ++i) sw[col][koff + i] = e4m3_to_f32((uint8_t) (u >> (8 * i)));
+            }
+            if (tid < kW4BigCols)
+                wsc[tid] = ue8m0_to_f32(wbase[(size_t) (col0 + tid) * row_bytes + b128 * 132 + sub]);
+        }
+        __syncthreads();
+        float sub[4][4] = {};
+        for (int k = 0; k < kW4BigGroup; ++k) {
+            const float a0 = sa[rb][k], a1 = sa[rb + 1][k], a2 = sa[rb + 2][k], a3 = sa[rb + 3][k];
+            const float w0 = sw[cb][k], w1 = sw[cb + 1][k], w2 = sw[cb + 2][k], w3 = sw[cb + 3][k];
+            sub[0][0] = fmaf(a0, w0, sub[0][0]); sub[0][1] = fmaf(a0, w1, sub[0][1]);
+            sub[0][2] = fmaf(a0, w2, sub[0][2]); sub[0][3] = fmaf(a0, w3, sub[0][3]);
+            sub[1][0] = fmaf(a1, w0, sub[1][0]); sub[1][1] = fmaf(a1, w1, sub[1][1]);
+            sub[1][2] = fmaf(a1, w2, sub[1][2]); sub[1][3] = fmaf(a1, w3, sub[1][3]);
+            sub[2][0] = fmaf(a2, w0, sub[2][0]); sub[2][1] = fmaf(a2, w1, sub[2][1]);
+            sub[2][2] = fmaf(a2, w2, sub[2][2]); sub[2][3] = fmaf(a2, w3, sub[2][3]);
+            sub[3][0] = fmaf(a3, w0, sub[3][0]); sub[3][1] = fmaf(a3, w1, sub[3][1]);
+            sub[3][2] = fmaf(a3, w2, sub[3][2]); sub[3][3] = fmaf(a3, w3, sub[3][3]);
+        }
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const float as = asc[rb + r];
+#pragma unroll
+            for (int c = 0; c < 4; ++c) acc[r][c] = fmaf(sub[r][c], as * wsc[cb + c], acc[r][c]);
+        }
+        __syncthreads();
+    }
+    if (p.relu2_act) {
+        const float cap = p.relu2_cap;
+#pragma unroll
+        for (int r = 0; r < 4; ++r)
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                const float v = fmaxf(cap * tanhf(acc[r][c] / cap), 0.0f);
+                st[rb + r][cb + c] = v * v;
+            }
+        __syncthreads();
+        auto* qc = static_cast<uint8_t*>(p.relu2_act);
+        auto* qs = qc + scale_off(p.relu2_rows, p.w_rows);
+        constexpr int kGroups = kW4BigCols / 32;
+        const int t32 = tid & 31, grp = tid >> 5;
+        for (int i = grp; i < valid * kGroups; i += 8) {
+            const int r = i / kGroups, cg = i % kGroups;
+            const int cl = cg * 32 + t32;
+            const float h = st[r][cl];
+            float amax = fabsf(h);
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+            const int64_t gr = row0 + r;
+            const int64_t dr = p.dst_ids ? p.dst_ids[gr] : gr;
+            const uint8_t sc = f32_to_ue8m0(amax);
+            const float inv = (amax > 0.0f) ? (1.0f / ue8m0_to_f32(sc)) : 0.0f;
+            qc[dr * p.w_rows + col0 + cl] = f32_to_e4m3(h * inv);
+            if (t32 == 0) qs[dr * (p.w_rows / 32) + (col0 + cl) / 32] = sc;
+        }
+        return;
+    }
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        if (rb + r >= valid) continue;
+        const int64_t gr = row0 + rb + r;
+        const int64_t dr = p.dst_ids ? p.dst_ids[gr] : gr;
+        float* dst = p.dst + dr * p.ld_dst + col0 + cb;
+#pragma unroll
+        for (int c = 0; c < 4; ++c) dst[c] = acc[r][c];
+    }
+#else
+    (void) p;
+#if defined(__HIP_DEVICE_COMPILE__)
+    __builtin_trap();
+#endif
+#endif
+}
 
 enum class WmmaTarget { none, gfx1101, gfx120x };
 
@@ -2162,6 +2488,31 @@ bool detail::try_run_w4_wmma(const Product& p, void* stream) {
 #endif
     return false;
 }
+bool detail::try_run_w4_fast(const Product& p, void* stream) {
+    if (!p.w_mxfp4 || !w4_fast_eligible(p) || !is_gfx1030_device()) return false;
+    if (w4_big_worth(p) && w4_big_eligible(p)) {
+        const dim3 grid((unsigned) (p.w_rows / kW4BigCols),
+                        (unsigned) (p.blocks * (kBlockTokensW4 / kW4BigRows)));
+        w4_big_gfx1030_kernel<true><<<grid, 256, 0, (cudaStream_t) stream>>>(p);
+        return true;
+    }
+    const dim3 grid((unsigned) (p.w_rows / kW4FastCols), (unsigned) (p.blocks * kW4FastTiles));
+    w4_fast_gfx1030_kernel<true><<<grid, 256, 0, (cudaStream_t) stream>>>(p);
+    return true;
+}
+bool detail::try_run_mx8_fast(const Product& p, void* stream) {
+    if (p.w_mxfp4 || !mx8_fast_eligible(p) || !is_gfx1030_device()) return false;
+    if (w4_big_worth(p) && mx8_big_eligible(p)) {
+        const dim3 grid((unsigned) (p.w_rows / kW4BigCols),
+                        (unsigned) (p.blocks * (kBlockTokens / kW4BigRows)));
+        w4_big_gfx1030_kernel<false><<<grid, 256, 0, (cudaStream_t) stream>>>(p);
+        return true;
+    }
+    const dim3 grid((unsigned) (p.w_rows / kW4FastCols),
+                    (unsigned) (p.blocks * (kBlockTokens / kW4FastRows)));
+    w4_fast_gfx1030_kernel<false><<<grid, 256, 0, (cudaStream_t) stream>>>(p);
+    return true;
+}
 bool detail::try_run_relu2_mx8_wmma(const Product& p, void* stream) {
     if (!relu2_mx8_wmma_eligible(p) || current_wmma_target() != WmmaTarget::gfx120x) return false;
     launch_gfx12<false, true>(p, stream);
@@ -2193,8 +2544,11 @@ void run(const Product& p, void* stream) {
         basalt::log::error("basalt", "prefill mxfp8: no FP16 input for this product");
         std::exit(1);
     }
+    // Plain MXFP8 products keep the generic WMMA kernel even on RDNA2: routing them through the
+    // tiled kernels above measured slower with both tiles (399 and 298 vs 493 t/s end-to-end).
     if (p.w_mxfp4 || p.relu2_act != nullptr) {
-        if (!detail::try_run_w4_wmma(p, stream) && !detail::try_run_relu2_mx8_wmma(p, stream))
+        if (!detail::try_run_w4_fast(p, stream) && !detail::try_run_w4_wmma(p, stream) &&
+            !detail::try_run_relu2_mx8_wmma(p, stream) && !detail::try_run_mx8_fast(p, stream))
             detail::run_scalar(p, stream);
         return;
     }
