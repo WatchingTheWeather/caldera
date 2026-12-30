@@ -1880,12 +1880,17 @@ bool is_gfx12_device() {
 }
 
 bool is_gfx1030_device() {
-    static const bool v = []() {
-        int dev = 0;
-        hipDeviceProp_t prop{};
-        if (hipGetDevice(&dev) != hipSuccess || hipGetDeviceProperties(&prop, dev) != hipSuccess) return false;
-        return detail::is_gfx103x_arch(prop.gcnArchName);
-    }();
+    int device = 0;
+    if (cudaGetDevice(&device) != cudaSuccess) return false;
+    // The active device can change with peer work; cache only this thread's last device (as below).
+    thread_local int last_device = -1;
+    thread_local bool v = false;
+    if (device != last_device) {
+        cudaDeviceProp prop{};
+        if (cudaGetDeviceProperties(&prop, device) != cudaSuccess) return false;
+        v = detail::is_gfx103x_arch(prop.gcnArchName);
+        last_device = device;
+    }
     return v;
 }
 
@@ -2008,7 +2013,7 @@ constexpr int kW4FastTiles = kBlockTokensW4 / kW4FastRows;   // row tiles per 96
 
 template <bool W4>
 __global__ __launch_bounds__(256, 2) void w4_fast_gfx1030_kernel(Product p) {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1030__)
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || defined(__gfx1033__) || defined(__gfx1034__) || defined(__gfx1035__) || defined(__gfx1036__))
     constexpr int kBT = W4 ? kBlockTokensW4 : kBlockTokens;       // rows per planned GEMM block
     constexpr int kTiles = kBT / kW4FastRows;                     // row tiles per planned block
     __shared__ float sa[kW4FastRows][kW4FastGroup + 1];
@@ -2156,15 +2161,18 @@ constexpr int kW4BigRows = 32, kW4BigCols = 128, kW4BigGroup = 32;
 
 template <bool W4>
 __global__ __launch_bounds__(256, 2) void w4_big_gfx1030_kernel(Product p) {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1030__)
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || defined(__gfx1033__) || defined(__gfx1034__) || defined(__gfx1035__) || defined(__gfx1036__))
     constexpr int kBT = W4 ? kBlockTokensW4 : kBlockTokens;
     constexpr int kTiles = kBT / kW4BigRows;
     __shared__ float sa[kW4BigRows][kW4BigGroup + 1];
-    __shared__ float sw[kW4BigCols][kW4BigGroup + 1];
     __shared__ float asc[kW4BigRows];
     __shared__ float wsc[kW4BigCols];
     __shared__ float lutf[16];
-    __shared__ float st[kW4BigRows][kW4BigCols];
+    // st only lives in the relu2 epilogue, after the last sw read: alias it over sw to fit 2 blocks/CU.
+    __shared__ union {
+        float swbuf[kW4BigCols][kW4BigGroup + 1];
+        float stbuf[kW4BigRows][kW4BigCols];
+    } sh;
     const int tid = (int) threadIdx.x;
     if (tid < 16) {
         static constexpr float kE[16] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
@@ -2226,8 +2234,8 @@ __global__ __launch_bounds__(256, 2) void w4_big_gfx1030_kernel(Product p) {
 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
                     const uint8_t q = (uint8_t) (u >> (8 * i));
-                    sw[col][boff + i] = lutf[q & 15];
-                    sw[col][kW4BigGroup / 2 + boff + i] = lutf[q >> 4];
+                    sh.swbuf[col][boff + i] = lutf[q & 15];
+                    sh.swbuf[col][kW4BigGroup / 2 + boff + i] = lutf[q >> 4];
                 }
             }
             if (tid < kW4BigCols)
@@ -2241,7 +2249,7 @@ __global__ __launch_bounds__(256, 2) void w4_big_gfx1030_kernel(Product p) {
                 uint32_t u;
                 __builtin_memcpy(&u, wbase + (size_t) (col0 + col) * row_bytes + b128 * 132 + 4 + sub * 32 + koff, 4);
 #pragma unroll
-                for (int i = 0; i < 4; ++i) sw[col][koff + i] = e4m3_to_f32((uint8_t) (u >> (8 * i)));
+                for (int i = 0; i < 4; ++i) sh.swbuf[col][koff + i] = e4m3_to_f32((uint8_t) (u >> (8 * i)));
             }
             if (tid < kW4BigCols)
                 wsc[tid] = ue8m0_to_f32(wbase[(size_t) (col0 + tid) * row_bytes + b128 * 132 + sub]);
@@ -2250,7 +2258,7 @@ __global__ __launch_bounds__(256, 2) void w4_big_gfx1030_kernel(Product p) {
         float sub[4][4] = {};
         for (int k = 0; k < kW4BigGroup; ++k) {
             const float a0 = sa[rb][k], a1 = sa[rb + 1][k], a2 = sa[rb + 2][k], a3 = sa[rb + 3][k];
-            const float w0 = sw[cb][k], w1 = sw[cb + 1][k], w2 = sw[cb + 2][k], w3 = sw[cb + 3][k];
+            const float w0 = sh.swbuf[cb][k], w1 = sh.swbuf[cb + 1][k], w2 = sh.swbuf[cb + 2][k], w3 = sh.swbuf[cb + 3][k];
             sub[0][0] = fmaf(a0, w0, sub[0][0]); sub[0][1] = fmaf(a0, w1, sub[0][1]);
             sub[0][2] = fmaf(a0, w2, sub[0][2]); sub[0][3] = fmaf(a0, w3, sub[0][3]);
             sub[1][0] = fmaf(a1, w0, sub[1][0]); sub[1][1] = fmaf(a1, w1, sub[1][1]);
@@ -2275,7 +2283,7 @@ __global__ __launch_bounds__(256, 2) void w4_big_gfx1030_kernel(Product p) {
 #pragma unroll
             for (int c = 0; c < 4; ++c) {
                 const float v = fmaxf(cap * tanhf(acc[r][c] / cap), 0.0f);
-                st[rb + r][cb + c] = v * v;
+                sh.stbuf[rb + r][cb + c] = v * v;
             }
         __syncthreads();
         auto* qc = static_cast<uint8_t*>(p.relu2_act);
@@ -2285,7 +2293,7 @@ __global__ __launch_bounds__(256, 2) void w4_big_gfx1030_kernel(Product p) {
         for (int i = grp; i < valid * kGroups; i += 8) {
             const int r = i / kGroups, cg = i % kGroups;
             const int cl = cg * 32 + t32;
-            const float h = st[r][cl];
+            const float h = sh.stbuf[r][cl];
             float amax = fabsf(h);
 #pragma unroll
             for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
