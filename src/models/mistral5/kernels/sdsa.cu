@@ -302,8 +302,8 @@ __device__ void idx_scores_wide_stage_gfx1030(const float* __restrict__ qf, cons
         }
         s_n = n;
     }
-    __shared__ __align__(16) uint16_t sa[kScoreRows * kIdxHeads][kIdxDim + 1];
-    __shared__ __align__(16) float sb[kWideKeys][kIdxDim + 1];   // FP32 staging: no per-load convert in the GEMM (values are exact E4M3 magnitudes)
+    __shared__ __align__(16) uint16_t sa[kScoreRows * kIdxHeads][kIdxDim + 4];
+    __shared__ __align__(16) float sb[kWideKeys][kIdxDim + 4];   // FP32 staging (132-float stride: float4 chunks stay 16B aligned)
     __shared__ float sks[kWideKeys];
     __syncthreads();
     if (key0 >= s_n) return;
@@ -336,19 +336,34 @@ __device__ void idx_scores_wide_stage_gfx1030(const float* __restrict__ qf, cons
         }
     }
     __syncthreads();
-    // Two A rows x 20 keys per thread: 22 LDS loads per 40 FMAs, same per-output
-    // accumulation order (d ascending), so scores stay bit-identical to the previous mapping.
+    // Two A rows x 20 keys per thread: float4 key-tile loads over 4-wide d chunks (one vector load
+    // serves 8 FMAs) and packed uint32 A loads; per-output accumulation order (d ascending) is
+    // unchanged, so scores stay bit-identical to the scalar mapping.
     const int ag2 = tid >> 2;                     // Arow pair (2*ag2, 2*ag2+1)
     const int kbase = (tid & 3) * (kWideKeys / 4);   // this thread's quarter of the key tile
     float acc0[kWideKeys / 4] = {}, acc1[kWideKeys / 4] = {};
-    for (int d = 0; d < kIdxDim; ++d) {
-        const float a0 = bk::f32_from_f16(sa[2 * ag2][d]);
-        const float a1 = bk::f32_from_f16(sa[2 * ag2 + 1][d]);
+    for (int d = 0; d < kIdxDim; d += 4) {
+        float a0v[4], a1v[4];
+#pragma unroll
+        for (int j = 0; j < 4; j += 2) {
+            const uint32_t p0 = *reinterpret_cast<const uint32_t*>(&sa[2 * ag2][d + j]);
+            const uint32_t p1 = *reinterpret_cast<const uint32_t*>(&sa[2 * ag2 + 1][d + j]);
+            a0v[j] = bk::f32_from_f16((uint16_t) p0);
+            a0v[j + 1] = bk::f32_from_f16((uint16_t) (p0 >> 16));
+            a1v[j] = bk::f32_from_f16((uint16_t) p1);
+            a1v[j + 1] = bk::f32_from_f16((uint16_t) (p1 >> 16));
+        }
 #pragma unroll
         for (int kk = 0; kk < kWideKeys / 4; ++kk) {
-            const float w = sb[kbase + kk][d];
-            acc0[kk] = fmaf(a0, w, acc0[kk]);
-            acc1[kk] = fmaf(a1, w, acc1[kk]);
+            const float4 w = *reinterpret_cast<const float4*>(&sb[kbase + kk][d]);
+            acc0[kk] = fmaf(a0v[0], w.x, acc0[kk]);
+            acc0[kk] = fmaf(a0v[1], w.y, acc0[kk]);
+            acc0[kk] = fmaf(a0v[2], w.z, acc0[kk]);
+            acc0[kk] = fmaf(a0v[3], w.w, acc0[kk]);
+            acc1[kk] = fmaf(a1v[0], w.x, acc1[kk]);
+            acc1[kk] = fmaf(a1v[1], w.y, acc1[kk]);
+            acc1[kk] = fmaf(a1v[2], w.z, acc1[kk]);
+            acc1[kk] = fmaf(a1v[3], w.w, acc1[kk]);
         }
     }
     __syncthreads();   // sb is dead; its storage becomes the [Arow][key] partials below
@@ -495,8 +510,8 @@ __device__ void idx_scores_decode_stage_gfx1030(const float* __restrict__ qf, co
         }
         s_n = n;
     }
-    __shared__ __align__(16) uint16_t sa[kDecScoreRows * kIdxHeads][kIdxDim + 1];
-    __shared__ __align__(16) float sb[kDecScoreKeys][kIdxDim + 1];   // FP32 staging (as the wide stage): no per-load convert (values are exact E4M3 magnitudes)
+    __shared__ __align__(16) uint16_t sa[kDecScoreRows * kIdxHeads][kIdxDim + 4];
+    __shared__ __align__(16) float sb[kDecScoreKeys][kIdxDim + 4];   // FP32 staging (as the wide stage; 132 stride keeps float4 chunks aligned)
     __shared__ float sks[kDecScoreKeys];
     __syncthreads();
     if (key0 >= s_n) return;
@@ -529,19 +544,34 @@ __device__ void idx_scores_decode_stage_gfx1030(const float* __restrict__ qf, co
         }
     }
     __syncthreads();
-    // Two A rows x 4 keys per thread: 6 LDS loads per 8 FMAs (was 9 per 8), no converts on the
-    // key side, same per-output accumulation order (d ascending) -- scores stay bit-identical.
+    // Two A rows x 4 keys per thread: float4 key-tile loads over 4-wide d chunks and packed uint32
+    // A loads (as the wide stage); same per-output accumulation order (d ascending), so decode
+    // scores stay bit-identical to the wide path's.
     const int ag2 = tid >> 4;                     // Arow pair (2*ag2, 2*ag2+1)
     const int kbase = (tid & 15) * (kDecScoreKeys / 16);   // this thread's sixteenth of the key tile
     float acc0[kDecScoreKeys / 16] = {}, acc1[kDecScoreKeys / 16] = {};
-    for (int d = 0; d < kIdxDim; ++d) {
-        const float a0 = bk::f32_from_f16(sa[2 * ag2][d]);
-        const float a1 = bk::f32_from_f16(sa[2 * ag2 + 1][d]);
+    for (int d = 0; d < kIdxDim; d += 4) {
+        float a0v[4], a1v[4];
+#pragma unroll
+        for (int j = 0; j < 4; j += 2) {
+            const uint32_t p0 = *reinterpret_cast<const uint32_t*>(&sa[2 * ag2][d + j]);
+            const uint32_t p1 = *reinterpret_cast<const uint32_t*>(&sa[2 * ag2 + 1][d + j]);
+            a0v[j] = bk::f32_from_f16((uint16_t) p0);
+            a0v[j + 1] = bk::f32_from_f16((uint16_t) (p0 >> 16));
+            a1v[j] = bk::f32_from_f16((uint16_t) p1);
+            a1v[j + 1] = bk::f32_from_f16((uint16_t) (p1 >> 16));
+        }
 #pragma unroll
         for (int kk = 0; kk < kDecScoreKeys / 16; ++kk) {
-            const float w = sb[kbase + kk][d];
-            acc0[kk] = fmaf(a0, w, acc0[kk]);
-            acc1[kk] = fmaf(a1, w, acc1[kk]);
+            const float4 w = *reinterpret_cast<const float4*>(&sb[kbase + kk][d]);
+            acc0[kk] = fmaf(a0v[0], w.x, acc0[kk]);
+            acc0[kk] = fmaf(a0v[1], w.y, acc0[kk]);
+            acc0[kk] = fmaf(a0v[2], w.z, acc0[kk]);
+            acc0[kk] = fmaf(a0v[3], w.w, acc0[kk]);
+            acc1[kk] = fmaf(a1v[0], w.x, acc1[kk]);
+            acc1[kk] = fmaf(a1v[1], w.y, acc1[kk]);
+            acc1[kk] = fmaf(a1v[2], w.z, acc1[kk]);
+            acc1[kk] = fmaf(a1v[3], w.w, acc1[kk]);
         }
     }
     __syncthreads();   // sb is dead; its storage becomes the [Arow][key] partials below
