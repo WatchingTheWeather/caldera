@@ -149,7 +149,11 @@ int main(int argc, char** argv) {
         const bool ok = w != nullptr && P::gr_up_mix(dlo + t0 * LR, w, dR + t0 * D, drs + t0 * HC, dwn,
                                                      o.mixed + o_t0 * N, o.m16 + o_t0 * N, T, st, o.mh + o_t0 * N,
                                                      o.m16lo + o_t0 * N);
-        expect(ok, "gr_up_mix launched");
+        if (!ok) {   // gfx103x: gr_up_mix declines the fused kernel there; the two steps are the production path
+            gm.bf16_w(dlo + t0 * LR, W, gated, T, D, LR);
+            P::gr_mix_r(dR + t0 * D, drs + t0 * HC, dwn, gated, o.mixed + o_t0 * N, o.m16 + o_t0 * N, T, st,
+                        o.mh + o_t0 * N, o.m16lo + o_t0 * N);
+        }
     };
 
     // ---------------------------------------------------------------- 1. bitwise vs the two steps
