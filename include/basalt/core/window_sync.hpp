@@ -8,21 +8,24 @@
 
 #include "basalt/gpu/runtime.hpp"
 
+#include "basalt/core/progress.hpp"
 #include "basalt/core/window_clock.hpp"
 
+#include <atomic>
 #include <chrono>
-#include <cstdio>
 #include <cstdlib>
+#include <string_view>
 #include <thread>
 
 namespace basalt::core::window_sync {
 
-/// Deadline for the blocking waits below: a copy wedged on this card's copy engine never signals, and an
-/// unbounded synchronize turns it into a multi-minute stall killed by the server's silence watchdog. Poll
-/// with a deadline instead; on expiry lay down the way that watchdog does (exit 70) so the server restarts
-/// the engine and re-reads the prompt promptly. BASALT_SYNC_TIMEOUT_S overrides (0 = unbounded). Decode
-/// window syncs complete in well under a second when healthy, so the budget never fires spuriously there;
-/// long prefill passes do not synchronize through here.
+/// Deadline for the blocking waits below, on gfx103x only (the arch whose SDMA copy ring wedges): a wedged
+/// copy never signals, and an unbounded synchronize turns it into a multi-minute stall killed by the
+/// server's silence watchdog. Poll with a deadline instead; on expiry end through the watchdog path
+/// (kStallExit) so the server restarts the engine promptly. Other targets keep the plain synchronize.
+/// The poll spins for the first 2 ms (healthy decode syncs complete there) and then backs off to 200 us
+/// sleeps, so the per-step hot path adds no wakeup latency. BASALT_SYNC_TIMEOUT_S overrides the deadline
+/// in seconds (0 = unbounded). Long prefill passes do not synchronize through here.
 inline long sync_timeout_s() {
     static const long v = []() {
         const char* e = std::getenv("BASALT_SYNC_TIMEOUT_S");
@@ -30,36 +33,64 @@ inline long sync_timeout_s() {
     }();
     return v;
 }
+inline bool sync_is_gfx103x() {
+#if defined(__HIPCC__)
+    static std::atomic<int> known[64];
+    int dev = -1;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    if (dev < 0 || dev >= 64) return false;
+    int v = known[dev].load(std::memory_order_acquire);
+    if (v == 0) {
+        hipDeviceProp_t prop{};
+        v = (cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
+             std::string_view(prop.gcnArchName).rfind("gfx103", 0) == 0)
+                ? 1
+                : -1;
+        if (v < 0) (void) cudaGetLastError();
+        known[dev].store(v, std::memory_order_release);
+    }
+    return v > 0;
+#else
+    return false;
+#endif
+}
 inline cudaError_t sync_stream_deadline(cudaStream_t s) {
-    const long limit = sync_timeout_s();
+    const long limit = sync_is_gfx103x() ? sync_timeout_s() : 0;
     if (limit <= 0) return cudaStreamSynchronize(s);
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(limit);
+    const auto start = std::chrono::steady_clock::now();
+    const auto deadline = start + std::chrono::seconds(limit);
     for (;;) {
         const cudaError_t ce = cudaStreamQuery(s);
         if (ce == cudaSuccess) return cudaSuccess;
         if (ce != cudaErrorNotReady) return ce;
-        if (std::chrono::steady_clock::now() >= deadline) {
-            std::fprintf(stderr, "[basalt] window sync: stream wedged >%ld s -- exiting so the server restarts the engine\n", limit);
-            std::fflush(stderr);
-            std::_Exit(70);
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) {
+            basalt::log::error("basalt", "window sync: stream wedged >%ld s -- exiting so the server restarts the engine", limit);
+            basalt::core::end_engine(basalt::core::kStallExit);
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        if (now - start > std::chrono::milliseconds(2))
+            std::this_thread::sleep_for(std::chrono::microseconds(200));
     }
 }
 inline cudaError_t sync_event_deadline(cudaEvent_t e) {
-    const long limit = sync_timeout_s();
+    const long limit = sync_is_gfx103x() ? sync_timeout_s() : 0;
     if (limit <= 0) return cudaEventSynchronize(e);
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(limit);
+    const auto start = std::chrono::steady_clock::now();
+    const auto deadline = start + std::chrono::seconds(limit);
     for (;;) {
         const cudaError_t ce = cudaEventQuery(e);
         if (ce == cudaSuccess) return cudaSuccess;
         if (ce != cudaErrorNotReady) return ce;
-        if (std::chrono::steady_clock::now() >= deadline) {
-            std::fprintf(stderr, "[basalt] window sync: event wedged >%ld s -- exiting so the server restarts the engine\n", limit);
-            std::fflush(stderr);
-            std::_Exit(70);
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) {
+            basalt::log::error("basalt", "window sync: event wedged >%ld s -- exiting so the server restarts the engine", limit);
+            basalt::core::end_engine(basalt::core::kStallExit);
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        if (now - start > std::chrono::milliseconds(2))
+            std::this_thread::sleep_for(std::chrono::microseconds(200));
     }
 }
 

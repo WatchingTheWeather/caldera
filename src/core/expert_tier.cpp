@@ -8,6 +8,7 @@
 
 #include "basalt/core/device.hpp"
 #include "basalt/core/exact_slots.hpp"
+#include "basalt/core/progress.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 
 #include "basalt/core/load_progress.hpp"
@@ -24,6 +25,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -32,6 +34,7 @@
 #include <cstring>
 #include <limits>
 #include <random>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -42,10 +45,12 @@ namespace {
 constexpr size_t kMaxPending = 128;              // copies claimed a window
 constexpr size_t kEvents = 2 * kMaxPending;      // a window's and the last one's copies
 
-// Poll a landing event/stream with a deadline instead of an unbounded sync: a copy wedged on this card's copy
-// engine never signals, and waiting forever turns it into a stall-watchdog kill minutes later. On expiry, exit
-// the way the watchdog does (70) so the server restarts the engine and re-reads the prompt promptly.
-// BASALT_LAND_TIMEOUT_S overrides the deadline in seconds (0 = unbounded, the historical behaviour).
+// Poll a landing event/stream with a deadline instead of an unbounded sync, on gfx103x only (the arch whose
+// SDMA copy ring wedges): a wedged copy never signals, and waiting forever turns it into a stall-watchdog
+// kill minutes later. On expiry, end through the watchdog path (kStallExit) so the server restarts the
+// engine and re-reads the prompt promptly. Other targets keep the plain synchronize. The poll spins for
+// the first 2 ms (normal landings complete there) and then backs off to 200 us sleeps, so the hot path
+// adds no wakeup latency. BASALT_LAND_TIMEOUT_S overrides the deadline in seconds (0 = unbounded).
 inline long land_timeout_s() {
     static const long v = []() {
         const char* e = std::getenv("BASALT_LAND_TIMEOUT_S");
@@ -53,8 +58,32 @@ inline long land_timeout_s() {
     }();
     return v;
 }
+inline bool land_is_gfx103x() {
+#if defined(__HIPCC__)
+    static std::atomic<int> known[64];
+    int dev = -1;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    if (dev < 0 || dev >= 64) return false;
+    int v = known[dev].load(std::memory_order_acquire);
+    if (v == 0) {
+        hipDeviceProp_t prop{};
+        v = (cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
+             std::string_view(prop.gcnArchName).rfind("gfx103", 0) == 0)
+                ? 1
+                : -1;
+        if (v < 0) (void) cudaGetLastError();
+        known[dev].store(v, std::memory_order_release);
+    }
+    return v > 0;
+#else
+    return false;
+#endif
+}
 inline bool land_wait_event(cudaEvent_t ev, const std::string& area, const std::string& what) {
-    const long limit = land_timeout_s();
+    const long limit = land_is_gfx103x() ? land_timeout_s() : 0;
     if (limit <= 0) {
         if (const cudaError_t ce = cudaEventSynchronize(ev); ce != cudaSuccess) {
             basalt::log::error(area.c_str(), "%s: %s", what.c_str(), cudaGetErrorString(ce));
@@ -62,7 +91,8 @@ inline bool land_wait_event(cudaEvent_t ev, const std::string& area, const std::
         }
         return true;
     }
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(limit);
+    const auto start = std::chrono::steady_clock::now();
+    const auto deadline = start + std::chrono::seconds(limit);
     for (;;) {
         const cudaError_t ce = cudaEventQuery(ev);
         if (ce == cudaSuccess) return true;
@@ -70,16 +100,18 @@ inline bool land_wait_event(cudaEvent_t ev, const std::string& area, const std::
             basalt::log::error(area.c_str(), "%s: %s", what.c_str(), cudaGetErrorString(ce));
             return false;
         }
-        if (std::chrono::steady_clock::now() >= deadline) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) {
             basalt::log::error(area.c_str(), "%s: no completion in %ld s (wedged copy queue) -- exiting so the server restarts the engine",
                                what.c_str(), limit);
-            std::_Exit(70);
+            basalt::core::end_engine(basalt::core::kStallExit);
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        if (now - start > std::chrono::milliseconds(2))
+            std::this_thread::sleep_for(std::chrono::microseconds(200));
     }
 }
 inline bool land_wait_stream(cudaStream_t st, const std::string& area, const std::string& what) {
-    const long limit = land_timeout_s();
+    const long limit = land_is_gfx103x() ? land_timeout_s() : 0;
     if (limit <= 0) {
         if (const cudaError_t ce = cudaStreamSynchronize(st); ce != cudaSuccess) {
             basalt::log::error(area.c_str(), "%s: %s", what.c_str(), cudaGetErrorString(ce));
@@ -87,7 +119,8 @@ inline bool land_wait_stream(cudaStream_t st, const std::string& area, const std
         }
         return true;
     }
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(limit);
+    const auto start = std::chrono::steady_clock::now();
+    const auto deadline = start + std::chrono::seconds(limit);
     for (;;) {
         const cudaError_t ce = cudaStreamQuery(st);
         if (ce == cudaSuccess) return true;
@@ -95,12 +128,14 @@ inline bool land_wait_stream(cudaStream_t st, const std::string& area, const std
             basalt::log::error(area.c_str(), "%s: %s", what.c_str(), cudaGetErrorString(ce));
             return false;
         }
-        if (std::chrono::steady_clock::now() >= deadline) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) {
             basalt::log::error(area.c_str(), "%s: no completion in %ld s (wedged copy queue) -- exiting so the server restarts the engine",
                                what.c_str(), limit);
-            std::_Exit(70);
+            basalt::core::end_engine(basalt::core::kStallExit);
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        if (now - start > std::chrono::milliseconds(2))
+            std::this_thread::sleep_for(std::chrono::microseconds(200));
     }
 }
 }  // namespace
