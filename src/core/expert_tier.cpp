@@ -32,6 +32,7 @@
 #include <cstring>
 #include <limits>
 #include <random>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -40,6 +41,68 @@ namespace {
 
 constexpr size_t kMaxPending = 128;              // copies claimed a window
 constexpr size_t kEvents = 2 * kMaxPending;      // a window's and the last one's copies
+
+// Poll a landing event/stream with a deadline instead of an unbounded sync: a copy wedged on this card's copy
+// engine never signals, and waiting forever turns it into a stall-watchdog kill minutes later. On expiry, exit
+// the way the watchdog does (70) so the server restarts the engine and re-reads the prompt promptly.
+// BASALT_LAND_TIMEOUT_S overrides the deadline in seconds (0 = unbounded, the historical behaviour).
+inline long land_timeout_s() {
+    static const long v = []() {
+        const char* e = std::getenv("BASALT_LAND_TIMEOUT_S");
+        return e ? std::atol(e) : 120;
+    }();
+    return v;
+}
+inline bool land_wait_event(cudaEvent_t ev, const std::string& area, const std::string& what) {
+    const long limit = land_timeout_s();
+    if (limit <= 0) {
+        if (const cudaError_t ce = cudaEventSynchronize(ev); ce != cudaSuccess) {
+            basalt::log::error(area.c_str(), "%s: %s", what.c_str(), cudaGetErrorString(ce));
+            return false;
+        }
+        return true;
+    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(limit);
+    for (;;) {
+        const cudaError_t ce = cudaEventQuery(ev);
+        if (ce == cudaSuccess) return true;
+        if (ce != cudaErrorNotReady) {
+            basalt::log::error(area.c_str(), "%s: %s", what.c_str(), cudaGetErrorString(ce));
+            return false;
+        }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            basalt::log::error(area.c_str(), "%s: no completion in %ld s (wedged copy queue) -- exiting so the server restarts the engine",
+                               what.c_str(), limit);
+            std::_Exit(70);
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+}
+inline bool land_wait_stream(cudaStream_t st, const std::string& area, const std::string& what) {
+    const long limit = land_timeout_s();
+    if (limit <= 0) {
+        if (const cudaError_t ce = cudaStreamSynchronize(st); ce != cudaSuccess) {
+            basalt::log::error(area.c_str(), "%s: %s", what.c_str(), cudaGetErrorString(ce));
+            return false;
+        }
+        return true;
+    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(limit);
+    for (;;) {
+        const cudaError_t ce = cudaStreamQuery(st);
+        if (ce == cudaSuccess) return true;
+        if (ce != cudaErrorNotReady) {
+            basalt::log::error(area.c_str(), "%s: %s", what.c_str(), cudaGetErrorString(ce));
+            return false;
+        }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            basalt::log::error(area.c_str(), "%s: no completion in %ld s (wedged copy queue) -- exiting so the server restarts the engine",
+                               what.c_str(), limit);
+            std::_Exit(70);
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+}
 }  // namespace
 
 ExpertTier::ExpertTier(ExpertTierSpec spec) : s_(std::move(spec)) {}
@@ -1170,14 +1233,12 @@ void ExpertTier::land(int layer) {
 
 void ExpertTier::land_all() {
     if (peer_after_ != nullptr) {
-        if (const cudaError_t ce = cudaEventSynchronize(peer_after_); ce != cudaSuccess)
-            basalt::log::error(s_.area.c_str(), "tier land_all second card wait: %s", cudaGetErrorString(ce));
+        land_wait_event(peer_after_, s_.area, "tier land_all second card wait");
         peer_after_ = nullptr;
     }
     issue(-1, kAllPieces);
     for (const Pending& p : pending_) {
-        if (const cudaError_t ce = cudaEventSynchronize(events_[(size_t) p.event]); ce != cudaSuccess)
-            basalt::log::error(s_.area.c_str(), "tier land_all layer %d sync: %s", p.layer, cudaGetErrorString(ce));
+        land_wait_event(events_[(size_t) p.event], s_.area, "tier land_all layer " + std::to_string(p.layer) + " sync");
         apply(p);
     }
     pending_.clear();
@@ -1194,10 +1255,8 @@ void ExpertTier::settle() {
     if (!await_reads(err)) basalt::log::error(s_.area.c_str(), "%s", err.c_str());
     land_all();
     for (const auto& [name, st] : std::array<std::pair<const char*, cudaStream_t>, 3>{
-             {{"copy", copy_stream_}, {"out", out_stream_}, {"fetch", fetch_stream_}}}) {
-        if (const cudaError_t ce = cudaStreamSynchronize(st); ce != cudaSuccess)
-            basalt::log::error(s_.area.c_str(), "tier settle %s sync: %s", name, cudaGetErrorString(ce));
-    }
+             {{"copy", copy_stream_}, {"out", out_stream_}, {"fetch", fetch_stream_}}})
+        land_wait_stream(st, s_.area, std::string("tier settle ") + name + " sync");
 }
 
 void ExpertTier::begin_token(int n_tokens) {
