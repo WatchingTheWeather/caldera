@@ -12,6 +12,7 @@
 #include <cuda_fp8.h>
 #endif
 #include <algorithm>
+#include <atomic>
 
 #include <cfloat>
 #include <cmath>

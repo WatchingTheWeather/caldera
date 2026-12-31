@@ -1709,6 +1709,28 @@ void gr_mix_r(const uint16_t* R, const float* rs, const float* w_norm, const flo
               int64_t T, void* stream, uint16_t* mixed_h, uint16_t* mixed16_lo) {
     gr_mix_r_t(R, rs, w_norm, gated, mixed, mixed16, T, stream, mixed_h, mixed16_lo);
 }
+#if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
+// gfx103x check, cached per device: gr_up_mix_t runs per layer per chunk, so the device-properties
+// query must not repeat on every call.
+inline bool gr_up_mix_gfx103x() {
+    static std::atomic<int> known[64];
+    int dev = -1;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    if (dev < 0 || dev >= 64) return false;
+    int v = known[dev].load(std::memory_order_acquire);
+    if (v == 0) {
+        cudaDeviceProp prop{};
+        v = (cudaGetDeviceProperties(&prop, dev) == cudaSuccess && prop.major == 10 && prop.minor >= 3) ? 1 : -1;
+        if (v < 0) (void) cudaGetLastError();
+        known[dev].store(v, std::memory_order_release);
+    }
+    return v > 0;
+}
+#endif
+
 template <class RT>
 bool gr_up_mix_t(const uint16_t* lo16, const uint16_t* w_up, const RT* R, const float* rs, const float* w_norm,
                  float* mixed, uint16_t* mixed16, int64_t T, void* stream, uint16_t* mixed_h, uint16_t* mixed16_lo) {
@@ -1717,15 +1739,10 @@ bool gr_up_mix_t(const uint16_t* lo16, const uint16_t* w_up, const RT* R, const 
         !al(mixed16, 4) || !al(mixed_h, 4) || !al(mixed16_lo, 4))
         return false;
 #if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
-    {
-        int dev = 0;
-        cudaDeviceProp prop{};
-        if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess && prop.major == 10 &&
-            prop.minor >= 3)
-            return false;   // gfx103x: the fused WMMA form measures ~3.7x slower than bf16_w + gr_mix_r
-                            // (prefill_hc_up_mix_test's bench on gfx1030) and the two steps are bitwise
-                            // identical there; let the caller take them.
-    }
+    if (gr_up_mix_gfx103x())
+        return false;   // gfx103x: the fused WMMA form measures ~3.7x slower than bf16_w + gr_mix_r
+                        // (prefill_hc_up_mix_test's bench on gfx1030) and the two steps are bitwise
+                        // identical there; let the caller take them.
 #endif
     if (T <= 0) return true;
     const dim3 grid(N / UM_BD, (unsigned) ((T + UM_BM - 1) / UM_BM));
