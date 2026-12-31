@@ -22,7 +22,7 @@ inline constexpr int kCudaCCMinor = kCudaCC % 10;
 
 #if defined(BASALT_BACKEND_HIP)
 /// Whether a card of compute capability major.minor runs this build's main kernels (RDNA 2 = 10.3+, RDNA 3 = 11.x, RDNA 4 = 12.x).
-inline constexpr bool cuda_cc_is_ours(int major, int minor) { return major >= 11 || (major == 10 && minor >= 3); }
+inline constexpr bool cuda_cc_is_ours(int major, int minor) { return major >= 11 || (major == 10 && minor >= 3) || (major == 10 && minor == 1) /* gfx1010 */; }
 
 /// "gfx1201;gfx1101", for messages.
 inline std::string cuda_cc_name() { return BASALT_HIP_ARCHES_STR; }

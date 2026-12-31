@@ -667,9 +667,38 @@ __device__ __forceinline__ uint32_t byte_perm(uint32_t x, uint32_t y, uint32_t s
 #define __reduce_xor_sync(mask, v)  basalt_hip_warp::reduce_xor_sync(static_cast<uint64_t>(mask), (v))
 #define __syncwarp(...)             basalt_hip_warp::syncwarp(__VA_ARGS__)
 
-#if defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__)
+#if defined(__gfx1010__) || defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__)
 #ifndef BASALT_HIP_GFX103
 #define BASALT_HIP_GFX103 1
+#endif
+
+#if defined(__gfx1010__)
+// RDNA 1 has no dot10/dot1 instructions: scalar emulations of the RDNA 2 builtins.
+namespace basalt_hip_gfx1010 {
+using v2f16 = _Float16 __attribute__((ext_vector_type(2)));
+__device__ __forceinline__ float fdot2(v2f16 a, v2f16 b, float c) {
+    return fmaf((float)a[1], (float)b[1], fmaf((float)a[0], (float)b[0], c));
+}
+__device__ __forceinline__ int sdot4(int a, int b, int c) {
+    int r = c;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        int x = (a >> (8 * i)) & 0xff;
+        int y = (b >> (8 * i)) & 0xff;
+        r += (x < 128 ? x : x - 256) * (y < 128 ? y : y - 256);
+    }
+    return r;
+}
+__device__ __forceinline__ uint32_t udot4(uint32_t a, uint32_t b, uint32_t c) {
+    uint32_t r = c;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) r += ((a >> (8 * i)) & 0xffu) * ((b >> (8 * i)) & 0xffu);
+    return r;
+}
+}  // namespace basalt_hip_gfx1010
+#define __builtin_amdgcn_fdot2(a, b, c, clamp) basalt_hip_gfx1010::fdot2((a), (b), (c))
+#define __builtin_amdgcn_sdot4(a, b, c, clamp) basalt_hip_gfx1010::sdot4((a), (b), (c))
+#define __builtin_amdgcn_udot4(a, b, c, clamp) basalt_hip_gfx1010::udot4((a), (b), (c))
 #endif
 namespace basalt_hip_gfx103 {
 using v2f16   = _Float16 __attribute__((ext_vector_type(2)));
@@ -816,6 +845,7 @@ __device__ __forceinline__ v8i32 wmma_i32_16x16x16_iu8_w32(bool sign_a, VecA a_i
     basalt_hip_gfx103::wmma_f32_16x16x16_bf16_w32((a), (b), (c))
 #define __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(sa, a, sb, b, c, clamp) \
     basalt_hip_gfx103::wmma_i32_16x16x16_iu8_w32((sa), (a), (sb), (b), (c))
+
 #endif
 
 __device__ __forceinline__ int __dp4a(int a, int b, int c) {

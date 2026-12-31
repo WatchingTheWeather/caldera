@@ -2023,7 +2023,7 @@ constexpr int kW4FastTiles = kBlockTokensW4 / kW4FastRows;   // row tiles per 96
 
 template <bool W4>
 __global__ __launch_bounds__(256, 2) void w4_fast_gfx1030_kernel(Product p) {
-#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || defined(__gfx1033__) || defined(__gfx1034__) || defined(__gfx1035__) || defined(__gfx1036__))
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1010__) || defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || defined(__gfx1033__) || defined(__gfx1034__) || defined(__gfx1035__) || defined(__gfx1036__))
     constexpr int kBT = W4 ? kBlockTokensW4 : kBlockTokens;       // rows per planned GEMM block
     constexpr int kTiles = kBT / kW4FastRows;                     // row tiles per planned block
     __shared__ float sa[kW4FastRows][kW4FastGroup + 1];
@@ -2171,7 +2171,7 @@ constexpr int kW4BigRows = 32, kW4BigCols = 128, kW4BigGroup = 32;
 
 template <bool W4>
 __global__ __launch_bounds__(256, 2) void w4_big_gfx1030_kernel(Product p) {
-#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || defined(__gfx1033__) || defined(__gfx1034__) || defined(__gfx1035__) || defined(__gfx1036__))
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1010__) || defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || defined(__gfx1033__) || defined(__gfx1034__) || defined(__gfx1035__) || defined(__gfx1036__))
     constexpr int kBT = W4 ? kBlockTokensW4 : kBlockTokens;
     constexpr int kTiles = kBT / kW4BigRows;
     __shared__ float sa[kW4BigRows][kW4BigGroup + 1];

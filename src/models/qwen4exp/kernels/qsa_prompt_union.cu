@@ -1212,7 +1212,7 @@ __global__ void __launch_bounds__(256, 1)
                         q_u4 = make_uint4(pack_h2(x0.x, x0.y), pack_h2(x0.z, x0.w), pack_h2(y0.x, y0.y), pack_h2(y0.z, y0.w));
                     }
                 }
-#if defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || defined(__gfx1034__) || defined(__gfx1035__) || defined(__gfx1036__)
+#if defined(__gfx1010__) || defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || defined(__gfx1034__) || defined(__gfx1035__) || defined(__gfx1036__)
                 using v2f16_q = _Float16 __attribute__((ext_vector_type(2)));
                 v2f16_q qv[4];
                 __builtin_memcpy(qv, &q_u4, 16);
@@ -1304,7 +1304,7 @@ __global__ void __launch_bounds__(256, 1)
             for (int i = 0; i < NK_G / 2; ++i) {
                 p_grp[i] = __shfl_sync(0xffffffffu, p_u[i], src_lane);
             }
-#if defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || defined(__gfx1034__) || defined(__gfx1035__) || defined(__gfx1036__)
+#if defined(__gfx1010__) || defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || defined(__gfx1034__) || defined(__gfx1035__) || defined(__gfx1036__)
             if constexpr (!Q8) {
                 using v2f16_p = _Float16 __attribute__((ext_vector_type(2)));
 #pragma unroll
