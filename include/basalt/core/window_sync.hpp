@@ -19,7 +19,7 @@
 
 namespace basalt::core::window_sync {
 
-/// Deadline for the blocking waits below, on gfx103x only (the arch whose SDMA copy ring wedges): a wedged
+/// Deadline for the blocking waits below, on gfx103x and gfx1010 (the arches whose SDMA copy ring wedges): a wedged
 /// copy never signals, and an unbounded synchronize turns it into a multi-minute stall killed by the
 /// server's silence watchdog. Poll with a deadline instead; on expiry end through the watchdog path
 /// (kStallExit) so the server restarts the engine promptly. Other targets keep the plain synchronize.
@@ -46,7 +46,7 @@ inline bool sync_is_gfx103x() {
     if (v == 0) {
         hipDeviceProp_t prop{};
         v = (cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
-             std::string_view(prop.gcnArchName).rfind("gfx103", 0) == 0)
+             (std::string_view(prop.gcnArchName).rfind("gfx103", 0) == 0 || std::string_view(prop.gcnArchName).rfind("gfx1010", 0) == 0))
                 ? 1
                 : -1;
         if (v < 0) (void) cudaGetLastError();

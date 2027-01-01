@@ -45,7 +45,7 @@ namespace {
 constexpr size_t kMaxPending = 128;              // copies claimed a window
 constexpr size_t kEvents = 2 * kMaxPending;      // a window's and the last one's copies
 
-// Poll a landing event/stream with a deadline instead of an unbounded sync, on gfx103x only (the arch whose
+// Poll a landing event/stream with a deadline instead of an unbounded sync, on gfx103x and gfx1010 (the arches whose
 // SDMA copy ring wedges): a wedged copy never signals, and waiting forever turns it into a stall-watchdog
 // kill minutes later. On expiry, end through the watchdog path (kStallExit) so the server restarts the
 // engine and re-reads the prompt promptly. Other targets keep the plain synchronize. The poll spins for
@@ -71,7 +71,7 @@ inline bool land_is_gfx103x() {
     if (v == 0) {
         hipDeviceProp_t prop{};
         v = (cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
-             std::string_view(prop.gcnArchName).rfind("gfx103", 0) == 0)
+             (std::string_view(prop.gcnArchName).rfind("gfx103", 0) == 0 || std::string_view(prop.gcnArchName).rfind("gfx1010", 0) == 0))
                 ? 1
                 : -1;
         if (v < 0) (void) cudaGetLastError();
