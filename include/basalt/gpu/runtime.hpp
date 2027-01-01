@@ -449,6 +449,10 @@ using __hip_fp8_e4m3   = __hip_fp8_e4m3_fnuz;
 using __hip_fp8x2_e4m3 = __hip_fp8x2_e4m3_fnuz;
 using __hip_fp8x4_e4m3 = __hip_fp8x4_e4m3_fnuz;
 inline constexpr __hip_fp8_interpretation_t __HIP_E4M3 = __HIP_E4M3_FNUZ;
+using __hip_fp8_e5m2   = __hip_fp8_e5m2_fnuz;
+using __hip_fp8x2_e5m2 = __hip_fp8x2_e5m2_fnuz;
+using __hip_fp8x4_e5m2 = __hip_fp8x4_e5m2_fnuz;
+inline constexpr __hip_fp8_interpretation_t __HIP_E5M2 = __HIP_E5M2_FNUZ;
 #endif
 using __nv_bfloat16       = __hip_bfloat16;
 using __nv_bfloat162      = __hip_bfloat162;
@@ -1063,6 +1067,9 @@ __device__ __forceinline__ int __vabs4(int a) {
 #endif
 #ifndef cudaDeviceMapHost
 #define cudaDeviceMapHost hipDeviceMapHost
+#endif
+#if HIP_VERSION_MAJOR < 7
+inline constexpr unsigned hipEventRecordDefault = 0;  // HIP<7: no event-record flags enum
 #endif
 #ifndef cudaStreamLegacy
 #define cudaStreamLegacy hipStreamLegacy

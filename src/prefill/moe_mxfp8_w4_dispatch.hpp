@@ -37,8 +37,8 @@ inline bool is_gfx120x_arch(std::string_view arch) {
 }
 inline bool is_gfx103x_arch(std::string_view arch) {
     const std::string_view id = arch.substr(0, arch.find(':'));
-    return id == "gfx1030" || id == "gfx1031" || id == "gfx1032" || id == "gfx1033" || id == "gfx1034" ||
-           id == "gfx1035" || id == "gfx1036";
+    return id == "gfx1010" || id == "gfx1030" || id == "gfx1031" || id == "gfx1032" || id == "gfx1033" || id == "gfx1034" ||
+           id == "gfx1035" || id == "gfx1036";  // gfx1010 (RDNA1) shares the gfx103x scalar-emulator paths
 }
 
 // The kernels use whole output tiles and whole K steps. These are host-visible checks only: as in the scalar path,

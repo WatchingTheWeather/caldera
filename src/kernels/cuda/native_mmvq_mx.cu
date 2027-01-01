@@ -85,7 +85,8 @@ bool is_gfx103x_device() {
     if (v == 0) {
         hipDeviceProp_t prop{};
         v = (cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
-             std::string_view(prop.gcnArchName).rfind("gfx103", 0) == 0)
+             (std::string_view(prop.gcnArchName).rfind("gfx103", 0) == 0 ||
+              std::string_view(prop.gcnArchName).rfind("gfx1010", 0) == 0))
                 ? 1
                 : -1;
         if (v < 0) (void) cudaGetLastError();

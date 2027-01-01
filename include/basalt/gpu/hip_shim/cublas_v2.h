@@ -24,7 +24,12 @@ inline cublasStatus_t cublasCreate(cublasHandle_t* h) { return hipblasCreate(h);
 inline cublasStatus_t cublasDestroy(cublasHandle_t h) { return hipblasDestroy(h); }
 inline cublasStatus_t cublasSetStream(cublasHandle_t h, cudaStream_t s) { return hipblasSetStream(h, s); }
 inline cublasStatus_t cublasSetWorkspace(cublasHandle_t h, void* ws, size_t bytes) {
+#if HIP_VERSION_MAJOR < 7
+    (void) h; (void) ws; (void) bytes;  // hipBLAS < 7 has no workspace API; rocBLAS manages its own
+    return CUBLAS_STATUS_SUCCESS;
+#else
     return hipblasSetWorkspace(h, ws, bytes);
+#endif
 }
 inline cublasStatus_t cublasSgemm(cublasHandle_t h, cublasOperation_t transa, cublasOperation_t transb,
                                   int m, int n, int k, const float* alpha, const float* A, int lda,
@@ -38,8 +43,13 @@ inline cublasStatus_t cublasGemmEx(cublasHandle_t h, cublasOperation_t transa, c
                                    const void* beta,
                                    void* C, cudaDataType_t Ctype, int ldc,
                                    cublasComputeType_t computeType, cublasGemmAlgo_t algo) {
+#if HIP_VERSION_MAJOR < 7
+    return hipblasGemmEx_v2(h, transa, transb, m, n, k, alpha, A, Atype, lda, B, Btype, ldb, beta, C, Ctype, ldc,
+                            computeType, algo);
+#else
     return hipblasGemmEx(h, transa, transb, m, n, k, alpha, A, Atype, lda, B, Btype, ldb, beta, C, Ctype, ldc,
                          computeType, algo);
+#endif
 }
 inline cublasStatus_t cublasGemmStridedBatchedEx(cublasHandle_t h, cublasOperation_t transa, cublasOperation_t transb,
                                                  int m, int n, int k, const void* alpha,
@@ -48,7 +58,13 @@ inline cublasStatus_t cublasGemmStridedBatchedEx(cublasHandle_t h, cublasOperati
                                                  const void* beta,
                                                  void* C, cudaDataType_t Ctype, int ldc, long long strideC,
                                                  int batchCount, cublasComputeType_t computeType, cublasGemmAlgo_t algo) {
+#if HIP_VERSION_MAJOR < 7
+    return hipblasGemmStridedBatchedEx_v2(h, transa, transb, m, n, k, alpha, A, Atype, lda, strideA,
+                                          B, Btype, ldb, strideB, beta, C, Ctype, ldc, strideC,
+                                          batchCount, computeType, algo);
+#else
     return hipblasGemmStridedBatchedEx(h, transa, transb, m, n, k, alpha, A, Atype, lda, strideA,
                                        B, Btype, ldb, strideB, beta, C, Ctype, ldc, strideC,
                                        batchCount, computeType, algo);
+#endif
 }

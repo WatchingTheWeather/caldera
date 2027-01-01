@@ -2183,7 +2183,11 @@ bool ExpertTier::open_base(int64_t per_layer, std::string& err) {
         }
         if (any_tiered) base_cap_ = std::move(caps);
     }
+#if HIP_VERSION_MAJOR < 7
+    const bool seg = false;  // segmented VMM arena mappings are not accessible on HIP<7/gfx1010 (arena cudaMemset: invalid argument)
+#else
     const bool seg = s_.lend_segment > 0 && homes_.main == 0 && nb > 0 && core::vmm::supported();
+#endif
     if (seg) {
         std::stable_sort(order.begin(), order.end(), [&](int32_t a, int32_t b) {
             const int la = layer_of[(size_t) a], lb = layer_of[(size_t) b];

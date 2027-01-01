@@ -353,7 +353,11 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
     // Zeroed so a slot read before it is filled is a DETERMINISTIC wrong answer rather than whatever the
     // allocator handed back.  A stale block of a previous process's memory would still sum to finite floats.
     if (cudaMemset(base_, 0, (size_t) want) != cudaSuccess) {
-        err = "ExpertCache: cudaMemset of the slot arena failed";
+        char buf[256];
+        std::snprintf(buf, sizeof buf, "ExpertCache: cudaMemset of the slot arena failed: %s (want %.2f GiB, %lld slots x %lld B)",
+                      cudaGetErrorString(cudaGetLastError()), (double) want / 1073741824.0,
+                      (long long) n_slots, (long long) blob_bytes);
+        err = buf;
         close();
         return false;
     }
