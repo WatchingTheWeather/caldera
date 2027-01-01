@@ -2754,7 +2754,7 @@ static bool qsa_union_is_gfx103() {
     int dev = 0;
     (void) cudaGetDevice(&dev);
     cudaDeviceProp prop{};
-    cached = (cudaGetDeviceProperties(&prop, dev) == cudaSuccess && prop.major == 10 && prop.minor == 3) ? 1 : 0;
+    cached = (cudaGetDeviceProperties(&prop, dev) == cudaSuccess && prop.major == 10 && (prop.minor == 3 || prop.minor == 1)) ? 1 : 0;
     return cached != 0;
 }
 #endif
