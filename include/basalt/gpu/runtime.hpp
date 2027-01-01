@@ -584,11 +584,7 @@ __device__ __forceinline__ T shfl_xor_fallback(T var, int laneMask, int width) {
     return shfl_sync_fallback(var, lane ^ laneMask, 32);
 }
 __device__ __forceinline__ uint64_t ballot_fallback(int pred) {
-    uint64_t mask = 0;
-    const uint32_t p = pred ? 1u : 0u;
-#pragma unroll
-    for (int j = 0; j < 32; ++j) mask |= (uint64_t) (__builtin_amdgcn_ds_bpermute((unsigned) (j << 2), p) & 1u) << j;
-    return mask & (warpSize >= 64 ? ~0ull : ((1ull << warpSize) - 1ull));
+    return (uint64_t) __ballot(pred);
 }
 #endif
 template <typename T>
