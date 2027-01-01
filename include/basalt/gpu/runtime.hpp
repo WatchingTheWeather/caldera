@@ -790,14 +790,16 @@ __device__ __forceinline__ float fdot2(v2f16 a, v2f16 b, float c) {
     return fmaf((float)a[1], (float)b[1], fmaf((float)a[0], (float)b[0], c));
 }
 __device__ __forceinline__ int sdot4(int a, int b, int c) {
-    int r = c;
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        int x = (a >> (8 * i)) & 0xff;
-        int y = (b >> (8 * i)) & 0xff;
-        r += (x < 128 ? x : x - 256) * (y < 128 ? y : y - 256);
-    }
-    return r;
+    // RDNA1 has no v_dot4, but v_mul_i32_i24 with SDWA byte-selects does exact
+    // 8-bit signed-lane products (sext on the selected bytes): 4 muls + 3 adds.
+    // (Explicit-vcc asm adds are rejected on gfx1010; plain C++ adds are exact.)
+    int p0, p1, p2, p3, tmp;
+    asm("v_mul_i32_i24 %0, sext(%1), sext(%2) dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:BYTE_0 src1_sel:BYTE_0" : "=v"(p0) : "v"(a), "v"(b));
+    asm("v_mul_i32_i24 %0, sext(%1), sext(%2) dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:BYTE_1 src1_sel:BYTE_1" : "=v"(p1) : "v"(a), "v"(b));
+    asm("v_mul_i32_i24 %0, sext(%1), sext(%2) dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:BYTE_2 src1_sel:BYTE_2" : "=v"(p2) : "v"(a), "v"(b));
+    asm("v_mul_i32_i24 %0, sext(%1), sext(%2) dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:BYTE_3 src1_sel:BYTE_3" : "=v"(p3) : "v"(a), "v"(b));
+    tmp = p0 + p1; tmp += p2; tmp += p3;
+    return c + tmp;
 }
 __device__ __forceinline__ uint32_t udot4(uint32_t a, uint32_t b, uint32_t c) {
     uint32_t r = c;
