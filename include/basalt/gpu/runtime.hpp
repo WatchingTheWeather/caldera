@@ -960,6 +960,15 @@ __device__ __forceinline__ v8i32 wmma_i32_16x16x16_iu8_w32(bool sign_a, VecA a_i
 
 #endif
 
+#if defined(__HIPCC__) && defined(__clang__) && __clang_major__ < 19
+// ROCm 6.2's clang has the 2-arg __builtin_amdgcn_fence; newer clang takes a third
+// (memory-kind) argument, which upstream call sites now pass. Drop it under the
+// macro: the 2-arg form fences all memory at the scope, at least as strong.
+// (the ordering argument must stay a compile-time constant for the builtin, so this
+// is a macro dropping the extra argument in place, not a wrapper function)
+#define __builtin_amdgcn_fence(order, scope, ...) __builtin_amdgcn_fence(order, scope)
+#endif
+
 __device__ __forceinline__ int __dp4a(int a, int b, int c) {
 #if defined(BASALT_HIP_GFX103)
     return __builtin_amdgcn_sdot4(a, b, c, false);
