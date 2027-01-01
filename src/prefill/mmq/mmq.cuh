@@ -312,7 +312,7 @@ static constexpr __device__ ggml_cuda_mmq_util_funcs ggml_cuda_mmq_get_util_func
 #if defined(__gfx1010__)
             return ggml_cuda_mmq_util_funcs(
                 ggml_cuda_mmq_load_tiles_q8_0<type, J, fallback>,
-                ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma_rdna1<type, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4>,
+                ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma_direct_rdna1<type, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4>,
                 ggml_cuda_mmq_write_back_mma<type, J, fallback>);
 #endif
 #if defined(BASALT_MMQ_HIP_WMMA)

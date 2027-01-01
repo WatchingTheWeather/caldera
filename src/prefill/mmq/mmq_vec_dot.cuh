@@ -549,6 +549,77 @@ static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma_rdna1
     }
 }
 
+// RDNA1 direct formulation of ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma_rdna1: lane
+// (g = lane>>2, t = lane&3) owns C entries (row g / g+8, col 2t / 2t+1) of each
+// m16n8k32 tile and reads its A/B int32 packs straight from the staged tiles.
+// Integer accumulation is exact in any order, and the per-chunk float scaling
+// (sum += C*dA*dB, chunks ascending) matches the mma path bitwise -- verified
+// against a copy of the fragment path (2048/2048 outputs). No ldmatrix loads,
+// no fragment shuffles.
+template <ggml_type type, int J, bool fallback, mmq_q8_1_ds_layout ds_layout>
+static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma_direct_rdna1(
+    const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00) {
+    constexpr int sram_stride   = ggml_cuda_mmq_get_sram_stride(type, J, fallback);
+    constexpr int rows_per_warp = ggml_cuda_mmq_get_rows_per_warp(type, J, fallback);
+    constexpr int ntx           = rows_per_warp / 16;
+
+    y += (threadIdx.y % ntx) * (8 * MMQ_TILE_Y_K);
+
+    const int   * x_qs = (const int   *) x;
+    const float * x_df = (const float *) x_qs + 2*MMQ_TILE_NE_K;
+    const int   * y_qs = (const int   *) y + 4;
+    const float * y_df = (const float *) y;
+    const half2 * y_ds = (const half2 *) y;
+
+    const int lane = threadIdx.x & 31;
+    const int g = lane >> 2, t = lane & 3;
+    const int i0 = (threadIdx.y / ntx) * rows_per_warp;
+
+#pragma unroll 1
+    for (int n = 0; n < ntx; ++n) {
+        const int R0 = i0 + n * 16 + g;
+        const int R1 = R0 + 8;
+#pragma unroll
+        for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QI8_0) {
+            const int k0 = k00 + k01;
+            uint32_t aw0[8], aw1[8];
+#pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                aw0[w] = (uint32_t) x_qs[R0 * sram_stride + k0 + w];
+                aw1[w] = (uint32_t) x_qs[R1 * sram_stride + k0 + w];
+            }
+            const float dA0 = x_df[R0 * sram_stride + k0 / QI8_0];
+            const float dA1 = x_df[R1 * sram_stride + k0 / QI8_0];
+#pragma unroll 1
+            for (int j0 = 0; j0 < J; j0 += ntx * 8) {
+                const int col0 = j0 + 2 * t, col1 = col0 + 1;
+                int C0 = 0, C1 = 0, C2 = 0, C3 = 0;
+#pragma unroll
+                for (int w = 0; w < 8; ++w) {
+                    const int bw0 = y_qs[col0 * MMQ_TILE_Y_K + k01 + w];
+                    const int bw1 = y_qs[col1 * MMQ_TILE_Y_K + k01 + w];
+                    C0 = __dp4a((int) aw0[w], bw0, C0);
+                    C1 = __dp4a((int) aw0[w], bw1, C1);
+                    C2 = __dp4a((int) aw1[w], bw0, C2);
+                    C3 = __dp4a((int) aw1[w], bw1, C3);
+                }
+                float dB0, dB1;
+                if (ds_layout == MMQ_Q8_1_DS_LAYOUT_D4) {
+                    dB0 = y_df[col0 * MMQ_TILE_Y_K + k01 / QI8_1];
+                    dB1 = y_df[col1 * MMQ_TILE_Y_K + k01 / QI8_1];
+                } else {
+                    dB0 = __low2float(y_ds[col0 * MMQ_TILE_Y_K + k01 / QI8_1]);
+                    dB1 = __low2float(y_ds[col1 * MMQ_TILE_Y_K + k01 / QI8_1]);
+                }
+                sum[(j0 / 8 + n) * 4 + 0] += C0 * dA0 * dB0;
+                sum[(j0 / 8 + n) * 4 + 1] += C1 * dA0 * dB1;
+                sum[(j0 / 8 + n) * 4 + 2] += C2 * dA1 * dB0;
+                sum[(j0 / 8 + n) * 4 + 3] += C3 * dA1 * dB1;
+            }
+        }
+    }
+}
+
 // Formats with a per-block scale and minimum (Q5_1, Q4_K, Q5_K) against DS4 activations: d_x*d_y*dot + m_x*s_y.
 template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_1_q8_1_mma(
         const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00) {
