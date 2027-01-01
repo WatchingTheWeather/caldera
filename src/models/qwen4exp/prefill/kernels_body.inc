@@ -286,6 +286,41 @@ __device__ void gr_up_mix_block(const uint16_t* __restrict__ lo16, const uint16_
                 *reinterpret_cast<const uint4*>(w_up + wr * LR + kt * UM_BK + ch * 8);
         }
         __syncthreads();
+#if defined(__gfx1010__)
+        // RDNA1 direct formulation of the wmma chain above (reference order: runtime.hpp's
+        // basalt_hip_gfx103 wmma emulation): lane (half = lane>>4, cl = lane&15) owns
+        // acc[mt][c][i] = (row wm*32+mt*16+2i+half, col wn*16+cl) and accumulates k
+        // ascending -- bitwise the emulation's FMA chain, without fragment shuffles.
+        {
+            const int hf = lane >> 4, cl = lane & 15;
+#pragma unroll
+            for (int kk = 0; kk < UM_BK; kk += 16) {
+#pragma unroll
+                for (int p = 0; p < 8; ++p) {
+                    uint32_t ap[2][8];
+#pragma unroll
+                    for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+                        for (int i = 0; i < 8; ++i)
+                            ap[mt][i] = *reinterpret_cast<const uint32_t*>(&As[(wm * 32 + mt * 16 + 2 * i + hf) * SA_STRIDE + kk + 2 * p]);
+#pragma unroll
+                    for (int c = 0; c < HC; ++c) {
+                        const uint32_t bp = *reinterpret_cast<const uint32_t*>(&Bs[(c * UM_BD + wn * 16 + cl) * SA_STRIDE + kk + 2 * p]);
+                        const float b0 = __uint_as_float(bp << 16);
+                        const float b1 = __uint_as_float(bp & 0xffff0000u);
+#pragma unroll
+                        for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+                            for (int i = 0; i < 8; ++i) {
+                                const uint32_t a_ = ap[mt][i];
+                                acc[mt][c][i] = fmaf(__uint_as_float(a_ & 0xffff0000u), b1,
+                                                     fmaf(__uint_as_float(a_ << 16), b0, acc[mt][c][i]));
+                            }
+                    }
+                }
+            }
+        }
+#else
 #pragma unroll
         for (int kk = 0; kk < UM_BK; kk += 16) {
             const wmma_v16bf16 a0 = *reinterpret_cast<const wmma_v16bf16*>(&As[(wm * 32 + 0  + l_row) * SA_STRIDE + kk]);
@@ -297,6 +332,7 @@ __device__ void gr_up_mix_block(const uint16_t* __restrict__ lo16, const uint16_
                 acc[1][c] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a1, b, acc[1][c]);
             }
         }
+#endif
         __syncthreads();
     }
     const int d_col = lane & 15;
