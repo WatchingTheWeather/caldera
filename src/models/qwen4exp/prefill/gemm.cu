@@ -1248,7 +1248,7 @@ bool hip_is_gfx103(int dev) {
         int maj = 0, min = 0;
         (void) cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev);
         (void) cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev);
-        v = (maj == 10 && min >= 3) ? 1 : -1;
+        v = (maj == 10 && (min >= 3 || min == 1)) ? 1 : -1;  // gfx1010 (RDNA1) shares the gfx103x scalar paths; hipBLASLt has no gfx1010 libraries
         cache[dev].store(v, std::memory_order_relaxed);
     }
     return v == 1;

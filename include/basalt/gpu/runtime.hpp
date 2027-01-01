@@ -356,7 +356,12 @@ inline cudaError_t cudaEventRecord(cudaEvent_t event, cudaStream_t stream = null
     return hipEventRecord(event, stream);
 }
 inline cudaError_t cudaEventRecordWithFlags(cudaEvent_t event, cudaStream_t stream = nullptr, unsigned int flags = 0) {
+#if HIP_VERSION_MAJOR < 7
+    (void) flags;
+    return hipEventRecord(event, stream);
+#else
     return hipEventRecordWithFlags(event, stream, flags);
+#endif
 }
 inline cudaError_t cudaEventSynchronize(cudaEvent_t event) {
     return hipEventSynchronize(event);
@@ -439,6 +444,12 @@ inline cudaError_t cudaLaunchHostFunc(cudaStream_t stream, cudaHostFn_t fn, void
 
 #if defined(__HIPCC__)
 // ---- Device FP16 / BF16 / FP8 & cache-streaming load aliases ------------------------------------
+#if HIP_VERSION_MAJOR < 7
+using __hip_fp8_e4m3   = __hip_fp8_e4m3_fnuz;
+using __hip_fp8x2_e4m3 = __hip_fp8x2_e4m3_fnuz;
+using __hip_fp8x4_e4m3 = __hip_fp8x4_e4m3_fnuz;
+inline constexpr __hip_fp8_interpretation_t __HIP_E4M3 = __HIP_E4M3_FNUZ;
+#endif
 using __nv_bfloat16       = __hip_bfloat16;
 using __nv_bfloat162      = __hip_bfloat162;
 using __nv_fp8_e4m3       = __hip_fp8_e4m3;
@@ -526,17 +537,91 @@ __device__ __forceinline__ unsigned int __vsub4(unsigned int a, unsigned int b) 
 // ROCm HIP's *_sync warp primitives require a 64-bit mask (uint64_t), whereas CUDA code passes 32-bit 0xFFFFFFFFu.
 // Promote any integer mask to uint64_t so all Wave32 kernels work unchanged.
 namespace basalt_hip_warp {
+#if HIP_VERSION_MAJOR < 7
+// HIP < 7 has no __shfl_*_sync / __ballot_sync device builtins: shared-memory fallbacks.
+template <typename T>
+__device__ __forceinline__ T shfl_sync_fallback(T var, int srcLane, int width) {
+    __shared__ T buf[64];
+    const int lane = (int) __lane_id();
+    buf[lane] = var;
+    __builtin_amdgcn_wave_barrier();
+    const int seg = (width >= 32) ? 0 : (lane & ~(width - 1));
+    T out = buf[seg | (srcLane & (width - 1))];
+    __builtin_amdgcn_wave_barrier();
+    return out;
+}
+template <typename T>
+__device__ __forceinline__ T shfl_down_fallback(T var, unsigned int delta, int width) {
+    __shared__ T buf[64];
+    const int lane = (int) __lane_id();
+    buf[lane] = var;
+    __builtin_amdgcn_wave_barrier();
+    const int seg = (width >= 32) ? 0 : (lane & ~(width - 1));
+    const int src = lane + (int) delta;
+    T out = (src < seg + width) ? buf[src] : var;
+    __builtin_amdgcn_wave_barrier();
+    return out;
+}
+template <typename T>
+__device__ __forceinline__ T shfl_up_fallback(T var, unsigned int delta, int width) {
+    __shared__ T buf[64];
+    const int lane = (int) __lane_id();
+    buf[lane] = var;
+    __builtin_amdgcn_wave_barrier();
+    const int seg = (width >= 32) ? 0 : (lane & ~(width - 1));
+    const int src = lane - (int) delta;
+    T out = (src >= seg) ? buf[src] : var;
+    __builtin_amdgcn_wave_barrier();
+    return out;
+}
+template <typename T>
+__device__ __forceinline__ T shfl_xor_fallback(T var, int laneMask, int width) {
+    (void) width;
+    __shared__ T buf[64];
+    const int lane = (int) __lane_id();
+    buf[lane] = var;
+    __builtin_amdgcn_wave_barrier();
+    T out = buf[lane ^ laneMask];
+    __builtin_amdgcn_wave_barrier();
+    return out;
+}
+__device__ __forceinline__ uint64_t ballot_fallback(int pred) {
+    __shared__ int buf[64];
+    const int lane = (int) __lane_id();
+    buf[lane] = pred ? 1 : 0;
+    __builtin_amdgcn_wave_barrier();
+    uint64_t mask = 0;
+    for (int i = 0; i < warpSize; ++i) mask |= (uint64_t) (buf[i] & 1) << i;
+    __builtin_amdgcn_wave_barrier();
+    return mask;
+}
+#endif
 template <typename T>
 __device__ __forceinline__ T shfl_sync(uint64_t mask, T var, int srcLane, int width = 32) {
+#if HIP_VERSION_MAJOR < 7
+    (void) mask;
+    return shfl_sync_fallback(var, srcLane, width);
+#else
     return ::__shfl_sync(mask, var, srcLane, width);
+#endif
 }
 template <typename T>
 __device__ __forceinline__ T shfl_down_sync(uint64_t mask, T var, unsigned int delta, int width = 32) {
+#if HIP_VERSION_MAJOR < 7
+    (void) mask;
+    return shfl_down_fallback(var, delta, width);
+#else
     return ::__shfl_down_sync(mask, var, delta, width);
+#endif
 }
 template <typename T>
 __device__ __forceinline__ T shfl_up_sync(uint64_t mask, T var, unsigned int delta, int width = 32) {
+#if HIP_VERSION_MAJOR < 7
+    (void) mask;
+    return shfl_up_fallback(var, delta, width);
+#else
     return ::__shfl_up_sync(mask, var, delta, width);
+#endif
 }
 #if defined(__HIP_DEVICE_COMPILE__) && (defined(__GFX10__) || defined(__GFX11__) || defined(__GFX12__))
 __device__ __forceinline__ uint32_t dpp_xor32(uint32_t bits, int laneMask) {
@@ -567,20 +652,50 @@ __device__ __forceinline__ T shfl_xor_sync(uint64_t mask, T var, int laneMask, i
         }
     }
 #endif
+#if HIP_VERSION_MAJOR < 7
+    (void) mask;
+    return shfl_xor_fallback(var, laneMask, width);
+#else
     return ::__shfl_xor_sync(mask, var, laneMask, width);
+#endif
 }
 __device__ __forceinline__ uint64_t ballot_sync(uint64_t mask, int predicate) {
+#if HIP_VERSION_MAJOR < 7
+    (void) mask;
+    return ballot_fallback(predicate);
+#else
     return ::__ballot_sync(mask, predicate);
+#endif
 }
 __device__ __forceinline__ int any_sync(uint64_t mask, int predicate) {
+#if HIP_VERSION_MAJOR < 7
+    return ballot_sync(mask, predicate) != 0;
+#else
     return ::__any_sync(mask, predicate);
+#endif
 }
 __device__ __forceinline__ int all_sync(uint64_t mask, int predicate) {
+#if HIP_VERSION_MAJOR < 7
+    const uint64_t full = (warpSize >= 64) ? ~0ull : ((1ull << warpSize) - 1ull);
+    return ballot_sync(mask, predicate) == full;
+#else
     return ::__all_sync(mask, predicate);
+#endif
 }
 template <typename T>
 __device__ __forceinline__ uint64_t match_any_sync(uint64_t mask, T value) {
+#if HIP_VERSION_MAJOR < 7
+    (void) mask;
+    __shared__ T buf[64];
+    const int lane = (int) __lane_id();
+    buf[lane] = value;
+    __builtin_amdgcn_wave_barrier();
+    const int pred = (buf[lane] == value) ? 1 : 0;
+    __builtin_amdgcn_wave_barrier();
+    return ballot_fallback(pred);
+#else
     return ::__match_any_sync(mask, value);
+#endif
 }
 template <typename T>
 __device__ __forceinline__ T reduce_add_sync(uint64_t mask, T value) {
@@ -1028,7 +1143,11 @@ inline constexpr cublasComputeType_t CUBLAS_COMPUTE_32F = HIPBLAS_COMPUTE_32F;
 inline constexpr cudaDataType_t CUDA_R_16F            = HIP_R_16F;
 inline constexpr cudaDataType_t CUDA_R_16BF           = HIP_R_16BF;
 inline constexpr cudaDataType_t CUDA_R_32F            = HIP_R_32F;
+#if HIP_VERSION_MAJOR < 7
+inline constexpr cudaDataType_t CUDA_R_8F_E4M3        = HIP_R_8F_E4M3_FNUZ;  // HIP<7 has no OCP E4M3 datatype
+#else
 inline constexpr cudaDataType_t CUDA_R_8F_E4M3        = HIP_R_8F_E4M3;
+#endif
 
 inline constexpr hipblasLtMatmulDescAttributes_t CUBLASLT_MATMUL_DESC_TRANSA = HIPBLASLT_MATMUL_DESC_TRANSA;
 inline constexpr hipblasLtMatmulDescAttributes_t CUBLASLT_MATMUL_DESC_TRANSB = HIPBLASLT_MATMUL_DESC_TRANSB;

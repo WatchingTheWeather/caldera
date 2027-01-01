@@ -228,7 +228,12 @@ int token_path(Context& context) {
     // copy on the current device's legacy stream.
     auto res_put = [&host_res](int32_t* dst) -> cudaError_t {
         const cudaError_t e = basalt::core::device_copy(dst, host_res.data(), host_res.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+#if HIP_VERSION_MAJOR < 7
+        // HIP < 7: hipStreamSynchronize(hipStreamLegacy) spuriously returns hipErrorContextIsDestroyed.
+        return e != cudaSuccess ? e : cudaDeviceSynchronize();
+#else
         return e != cudaSuccess ? e : cudaStreamSynchronize(cudaStreamLegacy);
+#endif
     };
     int32_t* d_res = nullptr;
     int32_t* d_hit_count = nullptr;
@@ -244,10 +249,14 @@ int token_path(Context& context) {
                 host_res[(size_t) (l * g.n_expert + e)] = slot;
                 if (slot != basalt::core::kNotResident) ++resident;
             }
-        if (cudaMalloc((void**) &d_res, host_res.size() * sizeof(int32_t)) != cudaSuccess ||
-            cudaMalloc((void**) &d_hit_count, sizeof(int32_t)) != cudaSuccess ||
-            res_put(d_res) != cudaSuccess) {
-            basalt::log::error("basalt generate", "the device residency table could not be staged");
+        const cudaError_t e_res = cudaMalloc((void**) &d_res, host_res.size() * sizeof(int32_t));
+        const cudaError_t e_hit = (e_res == cudaSuccess) ? cudaMalloc((void**) &d_hit_count, sizeof(int32_t)) : e_res;
+        const cudaError_t e_put = (e_hit == cudaSuccess) ? res_put(d_res) : e_hit;
+        if (e_res != cudaSuccess || e_hit != cudaSuccess || e_put != cudaSuccess) {
+            basalt::log::error("basalt generate",
+                               "the device residency table could not be staged: malloc_res=%d (%s) malloc_hit=%d (%s) put=%d (%s)",
+                               (int) e_res, cudaGetErrorString(e_res), (int) e_hit, cudaGetErrorString(e_hit), (int) e_put,
+                               cudaGetErrorString(e_put));
             return 1;
         }
         thits.d_res = d_res;

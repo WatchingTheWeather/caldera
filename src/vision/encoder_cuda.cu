@@ -248,11 +248,19 @@ struct CudaEncoder::Impl {
             return false;
         }
         const float one = 1.f, zero = 0.f;
+#if HIP_VERSION_MAJOR < 7
+        const hipDataType hdt = (dt == CUDA_R_16BF) ? HIP_R_16BF : HIP_R_32F;
+        const hipblasStatus_t hst = hipblasGemmEx_v2(
+            fallback_blas, HIPBLAS_OP_T, HIPBLAS_OP_N, N, M, K,
+            &one, W, hdt, K, X, hdt, K, &zero, Y, HIP_R_32F, N,
+            HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT);
+#else
         const hipDataType hdt = (dt == CUDA_R_16BF) ? HIP_R_16BF : HIP_R_32F;
         const hipblasStatus_t hst = hipblasGemmEx(
             fallback_blas, HIPBLAS_OP_T, HIPBLAS_OP_N, N, M, K,
             &one, W, hdt, K, X, hdt, K, &zero, Y, HIP_R_32F, N,
             HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT);
+#endif
         if (hst != HIPBLAS_STATUS_SUCCESS) {
             fail("hipblasGemmEx failed");
             return false;

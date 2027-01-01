@@ -2600,7 +2600,7 @@ __global__ __launch_bounds__(256, 2) void moe_fp4_run_wmma_kernel(Product p) {
                     __syncthreads();
                 }
             }
-            const float* tail = reinterpret_cast<const float*>(blob + p.tail_off);
+            const float* tail = reinterpret_cast<const float*>(reinterpret_cast<uintptr_t>(blob + p.tail_off));  // clang18: no cross-address-space reinterpret_cast
             const int64_t o0 = n0 + wn * 32 + l_row;
             const int64_t o1 = n0 + wn * 32 + 16 + l_row;
 #pragma unroll
@@ -2984,7 +2984,7 @@ __global__ __launch_bounds__(256, 2) void moe_fp4_run_wmma_128_kernel(Product p)
                     __syncthreads();
                 }
             }
-            const float* tail = reinterpret_cast<const float*>(blob + p.tail_off);
+            const float* tail = reinterpret_cast<const float*>(reinterpret_cast<uintptr_t>(blob + p.tail_off));  // clang18: no cross-address-space reinterpret_cast
             const int64_t o0 = n0 + ng_base;
             const bool vec_ok = ((p.ld_dst & 3) == 0) && (o0 + 3 < out_cols) &&
                 (p.dst_f16 ? ((reinterpret_cast<uintptr_t>(p.dst_f16) & 7u) == 0u)
@@ -3257,7 +3257,7 @@ __global__ __launch_bounds__(256, 2) void moe_fp4_run_wmma_128_kernel(Product p)
 #endif
                 }
             }
-            const float* tail = reinterpret_cast<const float*>(blob + p.tail_off);
+            const float* tail = reinterpret_cast<const float*>(reinterpret_cast<uintptr_t>(blob + p.tail_off));  // clang18: no cross-address-space reinterpret_cast
             const int64_t o0 = n0 + wn * 32 + l_row;
             const int64_t o1 = n0 + wn * 32 + 16 + l_row;
 #pragma unroll
