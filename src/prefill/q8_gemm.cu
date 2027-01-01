@@ -145,6 +145,9 @@ __global__ __launch_bounds__(BM * 2, (BM == 128 && BN == 128) ? 4 : 2) void q8_g
     alignas(16) __shared__ float s_ws[2][BN];
 
     float acc[2][kWn][8];
+#if defined(__gfx1010__)
+    float accf[4][8] = {};
+#endif
 #pragma unroll
     for (int mi = 0; mi < 2; ++mi)
 #pragma unroll
@@ -235,6 +238,35 @@ __global__ __launch_bounds__(BM * 2, (BM == 128 && BN == 128) ? 4 : 2) void q8_g
 #pragma unroll
         for (int kb = 0; kb < 2; ++kb) {
             if (kb == 1 && nkb < 2) break;
+#if defined(__gfx1010__)
+            {
+                const int rr0 = wm * 32 + (lane >> 2) * 4;
+                const int cc0 = wn * (BN / 2) + (lane & 3) * 8;
+                int32_t acci[4][8] = {};
+#pragma unroll
+                for (int kp = 0; kp < 8; ++kp) {
+                    uint32_t va[4], vb[8];
+#pragma unroll
+                    for (int mi = 0; mi < 4; ++mi)
+                        va[mi] = *reinterpret_cast<const uint32_t*>(&sa[rr0 + mi][kb * 32 + kp * 4]);
+#pragma unroll
+                    for (int nj = 0; nj < 8; ++nj)
+                        vb[nj] = *reinterpret_cast<const uint32_t*>(&sw[cc0 + nj][kb * 32 + kp * 4]);
+#pragma unroll
+                    for (int mi = 0; mi < 4; ++mi)
+#pragma unroll
+                        for (int nj = 0; nj < 8; ++nj)
+                            acci[mi][nj] = DP4A((int) va[mi], (int) vb[nj], acci[mi][nj]);
+                }
+#pragma unroll
+                for (int mi = 0; mi < 4; ++mi) {
+                    const float as = s_as[kb][rr0 + mi];
+#pragma unroll
+                    for (int nj = 0; nj < 8; ++nj)
+                        accf[mi][nj] = fmaf((float) acci[mi][nj], as * s_ws[kb][cc0 + nj], accf[mi][nj]);
+                }
+            }
+#else
             if constexpr (kWn == 2) {
                 v8i32 d00 = {0, 0, 0, 0, 0, 0, 0, 0};
                 v8i32 d01 = {0, 0, 0, 0, 0, 0, 0, 0};
@@ -325,10 +357,23 @@ __global__ __launch_bounds__(BM * 2, (BM == 128 && BN == 128) ? 4 : 2) void q8_g
                     }
                 }
             }
+#endif
         }
         __syncthreads();
     }
 
+#if defined(__gfx1010__)
+#pragma unroll
+    for (int mi = 0; mi < 4; ++mi) {
+        const int64_t t = m0 + wm * 32 + (lane >> 2) * 4 + mi;
+        if (t >= rows) continue;
+#pragma unroll
+        for (int nj = 0; nj < 8; ++nj) {
+            const int64_t r = n0 + wn * (BN / 2) + (lane & 3) * 8 + nj;
+            if (r < w_rows) store_q8_epi(dst, ld_dst, epi, t, r, accf[mi][nj]);
+        }
+    }
+#else
 #pragma unroll
     for (int nj = 0; nj < kWn; ++nj) {
         const int64_t r = n0 + wn * (kWn * 16) + nj * 16 + d_col;
@@ -348,6 +393,7 @@ __global__ __launch_bounds__(BM * 2, (BM == 128 && BN == 128) ? 4 : 2) void q8_g
             }
         }
     }
+#endif
 #endif
 }
 
