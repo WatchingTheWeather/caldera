@@ -519,7 +519,7 @@ __device__ __forceinline__ void consume(ChunkShared<In, DV>& sm, float* __restri
         const ControlTile& p = sg.control;
         float hist_acc[4] = {}, pred[4] = {};
         // pred = K S and hist = Q S (BF16 MMA, the state rounded to BF16 as their shared B operand)
-#pragma unroll
+#pragma unroll 1
         for (int m = 0; m < MT; ++m) {
             unsigned ka[4], qa[4];
             load_bf16_a(sg.qk.k, m * 16, lane, ka);
@@ -564,7 +564,7 @@ __device__ __forceinline__ void consume(ChunkShared<In, DV>& sm, float* __restri
         const unsigned db0 = movmatrix_t(pack_bf16x2(d[0] * p.suffix[g], d[1] * p.suffix[g]));
         const unsigned db1 = movmatrix_t(pack_bf16x2(d[2] * p.suffix[g + 8], d[3] * p.suffix[g + 8]));
         const float decay = p.prefix[CK - 1];
-#pragma unroll
+#pragma unroll 1
         for (int m = 0; m < MT; ++m) {
             st[m][0] *= decay; st[m][1] *= decay; st[m][2] *= decay; st[m][3] *= decay;
             unsigned af[4];
