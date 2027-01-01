@@ -67,6 +67,16 @@
       }
     },
     {
+      "name": "hip-rdna1",
+      "displayName": "HIP Release (RDNA 1: gfx1010)",
+      "inherits": "hip-base",
+      "cacheVariables": {
+        "BASALT_HIP_ARCHES": "gfx1010",
+        "CMAKE_HIP_ARCHITECTURES": "gfx1010",
+        "BASALT_MODELS": "qwen4exp;mistral5"
+      }
+    },
+    {
       "name": "hip-all-rdna",
       "displayName": "HIP Release (All RDNA 2 / 3 / 3.5 / 4)",
       "inherits": "hip-base",
@@ -96,6 +106,10 @@
     {
       "name": "hip-rdna2",
       "configurePreset": "hip-rdna2"
+    },
+    {
+      "name": "hip-rdna1",
+      "configurePreset": "hip-rdna1"
     },
     {
       "name": "hip-all-rdna",
@@ -136,6 +150,13 @@
       "steps": [
         { "type": "configure", "name": "hip-rdna2" },
         { "type": "build", "name": "hip-rdna2" }
+      ]
+    },
+    {
+      "name": "hip-rdna1",
+      "steps": [
+        { "type": "configure", "name": "hip-rdna1" },
+        { "type": "build", "name": "hip-rdna1" }
       ]
     },
     {
