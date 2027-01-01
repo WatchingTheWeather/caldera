@@ -541,59 +541,54 @@ namespace basalt_hip_warp {
 // HIP < 7 has no __shfl_*_sync / __ballot_sync device builtins: shared-memory fallbacks.
 template <typename T>
 __device__ __forceinline__ T shfl_sync_fallback(T var, int srcLane, int width) {
-    __shared__ T buf[64];
     const int lane = (int) __lane_id();
-    buf[lane] = var;
-    __builtin_amdgcn_wave_barrier();
     const int seg = (width >= 32) ? 0 : (lane & ~(width - 1));
-    T out = buf[seg | (srcLane & (width - 1))];
-    __builtin_amdgcn_wave_barrier();
-    return out;
+    const int src = seg | (srcLane & (width - 1));
+    if constexpr (sizeof(T) == 4) {
+        uint32_t bits;
+        __builtin_memcpy(&bits, &var, 4);
+        bits = __builtin_amdgcn_ds_bpermute((unsigned) (src << 2), bits);
+        T out;
+        __builtin_memcpy(&out, &bits, 4);
+        return out;
+    } else {
+        constexpr unsigned nchunks = (sizeof(T) + 3) / 4;
+        uint32_t in[nchunks] = {};
+        uint32_t res[nchunks] = {};
+        __builtin_memcpy(in, &var, sizeof(T));
+#pragma unroll
+        for (unsigned i = 0; i < nchunks; ++i) res[i] = __builtin_amdgcn_ds_bpermute((unsigned) (src << 2), in[i]);
+        T out;
+        __builtin_memcpy(&out, res, sizeof(T));
+        return out;
+    }
 }
 template <typename T>
 __device__ __forceinline__ T shfl_down_fallback(T var, unsigned int delta, int width) {
-    __shared__ T buf[64];
     const int lane = (int) __lane_id();
-    buf[lane] = var;
-    __builtin_amdgcn_wave_barrier();
     const int seg = (width >= 32) ? 0 : (lane & ~(width - 1));
     const int src = lane + (int) delta;
-    T out = (src < seg + width) ? buf[src] : var;
-    __builtin_amdgcn_wave_barrier();
-    return out;
+    return shfl_sync_fallback(var, (src < seg + width) ? src : lane, width);
 }
 template <typename T>
 __device__ __forceinline__ T shfl_up_fallback(T var, unsigned int delta, int width) {
-    __shared__ T buf[64];
     const int lane = (int) __lane_id();
-    buf[lane] = var;
-    __builtin_amdgcn_wave_barrier();
     const int seg = (width >= 32) ? 0 : (lane & ~(width - 1));
     const int src = lane - (int) delta;
-    T out = (src >= seg) ? buf[src] : var;
-    __builtin_amdgcn_wave_barrier();
-    return out;
+    return shfl_sync_fallback(var, (src >= seg) ? src : lane, width);
 }
 template <typename T>
 __device__ __forceinline__ T shfl_xor_fallback(T var, int laneMask, int width) {
     (void) width;
-    __shared__ T buf[64];
     const int lane = (int) __lane_id();
-    buf[lane] = var;
-    __builtin_amdgcn_wave_barrier();
-    T out = buf[lane ^ laneMask];
-    __builtin_amdgcn_wave_barrier();
-    return out;
+    return shfl_sync_fallback(var, lane ^ laneMask, 32);
 }
 __device__ __forceinline__ uint64_t ballot_fallback(int pred) {
-    __shared__ int buf[64];
-    const int lane = (int) __lane_id();
-    buf[lane] = pred ? 1 : 0;
-    __builtin_amdgcn_wave_barrier();
     uint64_t mask = 0;
-    for (int i = 0; i < warpSize; ++i) mask |= (uint64_t) (buf[i] & 1) << i;
-    __builtin_amdgcn_wave_barrier();
-    return mask;
+    const uint32_t p = pred ? 1u : 0u;
+#pragma unroll
+    for (int j = 0; j < 32; ++j) mask |= (uint64_t) (__builtin_amdgcn_ds_bpermute((unsigned) (j << 2), p) & 1u) << j;
+    return mask & (warpSize >= 64 ? ~0ull : ((1ull << warpSize) - 1ull));
 }
 #endif
 template <typename T>
@@ -686,13 +681,13 @@ template <typename T>
 __device__ __forceinline__ uint64_t match_any_sync(uint64_t mask, T value) {
 #if HIP_VERSION_MAJOR < 7
     (void) mask;
-    __shared__ T buf[64];
-    const int lane = (int) __lane_id();
-    buf[lane] = value;
-    __builtin_amdgcn_wave_barrier();
-    const int pred = (buf[lane] == value) ? 1 : 0;
-    __builtin_amdgcn_wave_barrier();
-    return ballot_fallback(pred);
+    uint64_t m = 0;
+#pragma unroll
+    for (int j = 0; j < 32; ++j) {
+        const T other = shfl_sync_fallback(value, j, 32);
+        m |= (uint64_t) (other == value) << j;
+    }
+    return m & (warpSize >= 64 ? ~0ull : ((1ull << warpSize) - 1ull));
 #else
     return ::__match_any_sync(mask, value);
 #endif
