@@ -11,7 +11,7 @@ using namespace ggml_cuda_mma;
 
 #include "mmq.cuh"
 
-#if defined(__HIPCC__) && (defined(BASALT_HIP_GFX11) || defined(BASALT_HIP_GFX12))
+#if defined(__HIPCC__) && (defined(BASALT_HIP_GFX11) || defined(BASALT_HIP_GFX12) || defined(BASALT_HIP_GFX103))
 #define BASALT_MMQ_HIP_WMMA 1
 #if defined(BASALT_HIP_GFX12)
 #define BASALT_MMQ_HIP_GFX12 1
@@ -460,6 +460,89 @@ static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma(
 #pragma unroll
                 for (int l = 0; l < tile_C::ne; ++l) {
                     sum[(j0/tile_C::J + n)*tile_C::ne + l] += C.x[l]*dA[n][l/2][k01/QI8_0]*dB[l%2];
+                }
+            }
+        }
+    }
+}
+
+
+// RDNA1 (gfx1010): ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma with the A minitiles loaded one at a time
+// (n outer) instead of all upfront. The upfront form holds ntx * (MMQ_TILE_NE_K/QI8_0) tiles plus
+// their scales in registers (256+ values at J=128) and spills to scratch on RDNA1; this form keeps
+// one minitile live and re-reads the B fragments per minitile from LDS. Same mma fragments, same
+// per-output accumulation order: bitwise identical results.
+template <ggml_type type, int J, bool fallback, mmq_q8_1_ds_layout ds_layout>
+static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma_rdna1(
+    const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00) {
+    typedef tile<16, 8, int> tile_A;
+    typedef tile< 8, 8, int> tile_B;
+    typedef tile<16, 8, int> tile_C;
+
+    constexpr int sram_stride   = ggml_cuda_mmq_get_sram_stride(type, J, fallback);
+    constexpr int rows_per_warp = ggml_cuda_mmq_get_rows_per_warp(type, J, fallback);
+    constexpr int ntx           = rows_per_warp/tile_C::I; // Number of x minitiles per warp.
+
+    y += (threadIdx.y % ntx) * (tile_C::J*MMQ_TILE_Y_K);
+
+    const int   * x_qs = (const int   *) x;
+    const float * x_df = (const float *) x_qs + 2*MMQ_TILE_NE_K;
+    const int   * y_qs = (const int   *) y + 4;
+    const float * y_df = (const float *) y;
+    const half2 * y_ds = (const half2 *) y;
+
+    const int i0 = (threadIdx.y/ntx)*rows_per_warp;
+
+#pragma unroll 1
+    for (int n = 0; n < ntx; ++n) {
+        tile_A A[MMQ_TILE_NE_K/QI8_0];
+        float dA[tile_C::ne/2][MMQ_TILE_NE_K/QI8_0];
+
+#pragma unroll
+        for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QI8_0) {
+            const int k0 = k00 + k01;
+
+            load_ldmatrix(A[k01/QI8_0], x_qs + (i0 + n*tile_A::I)*sram_stride + k0, sram_stride);
+        }
+
+#pragma unroll
+        for (int l = 0; l < tile_C::ne/2; ++l) {
+            const int i = i0 + n*tile_A::I + tile_C::get_i(2*l);
+
+#pragma unroll
+            for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QI8_0) {
+                const int k0 = k00 + k01;
+
+                dA[l][k01/QI8_0] = x_df[i*sram_stride + k0/QI8_0];
+            }
+        }
+
+#pragma unroll
+        for (int j0 = 0; j0 < J; j0 += ntx*tile_C::J) {
+#pragma unroll
+            for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QI8_0) {
+                tile_B B;
+                float dB[tile_C::ne/2];
+
+                load_generic(B, y_qs + j0*MMQ_TILE_Y_K + k01, MMQ_TILE_Y_K); // faster than load_ldmatrix
+
+#pragma unroll
+                for (int l = 0; l < tile_C::ne/2; ++l) {
+                    const int j = j0 + tile_C::get_j(l);
+
+                    if (ds_layout == MMQ_Q8_1_DS_LAYOUT_D4) {
+                        dB[l] =             y_df[j*MMQ_TILE_Y_K + k01/QI8_1];
+                    } else {
+                        dB[l] = __low2float(y_ds[j*MMQ_TILE_Y_K + k01/QI8_1]);
+                    }
+                }
+
+                tile_C C;
+                mma(C, A[k01/QI8_0], B);
+
+#pragma unroll
+                for (int l = 0; l < tile_C::ne; ++l) {
+                    sum[(j0/tile_C::J + n)*tile_C::ne + l] += C.x[l]*dA[l/2][k01/QI8_0]*dB[l%2];
                 }
             }
         }
